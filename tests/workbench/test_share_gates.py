@@ -785,6 +785,51 @@ class TestSecretScanGate:
         assert zip_path.read_bytes() == prior_zip
         assert calls == {"bl": 2, "th": 2}
 
+    @pytest.mark.parametrize("changed_setting", [
+        "custom_strings", "excluded_projects", "blocked_domains",
+    ])
+    def test_completed_share_cache_stays_readable_after_settings_change(
+        self, conn, monkeypatch, tmp_path, changed_setting,
+    ):
+        """History download serves the sent archive whatever was edited since."""
+        from hashlib import sha256
+        from clawjournal.workbench import daemon
+
+        share_id, settings, export_dir, prior_payload, calls = self._legacy_custom_draft(
+            conn, monkeypatch, tmp_path
+        )
+        prior_manifest = (export_dir / "manifest.json").read_bytes()
+        zip_path, _ = daemon._finalized_share_zip(export_dir)
+        prior_zip = zip_path.read_bytes()
+        conn.execute(
+            "UPDATE shares SET status='shared', shared_at=?, hosted_receipt_id=?, "
+            "bundle_hash=? WHERE share_id=?",
+            ("2026-01-01", "synthetic-receipt", sha256(prior_payload).hexdigest(), share_id),
+        )
+        conn.commit()
+        later = dict(settings)
+        later[changed_setting] = [*settings[changed_setting], {
+            "custom_strings": "LATER-ADDED-LITERAL",
+            "excluded_projects": "claude:demo",
+            "blocked_domains": "later.example.invalid",
+        }[changed_setting]]
+        assert daemon._redaction_settings_fingerprint(later) not in {
+            daemon._redaction_settings_fingerprint(settings),
+            _legacy_custom_matching_fingerprint(settings),
+        }
+
+        reused_dir, manifest, error = daemon._prepare_share_export_for_upload(
+            conn, share_id, get_share(conn, share_id), later,
+            reuse_finalized=True, ai_pii_review_enabled=False,
+        )
+        assert error is None
+        assert reused_dir == export_dir
+        assert [row["session_id"] for row in manifest["sessions"]] == ["legacy-custom"]
+        assert (export_dir / "sessions.jsonl").read_bytes() == prior_payload
+        assert (export_dir / "manifest.json").read_bytes() == prior_manifest
+        assert zip_path.read_bytes() == prior_zip
+        assert calls == {"bl": 2, "th": 2}
+
     @pytest.mark.parametrize("state", ["sealed", "submitting"])
     def test_pending_recurring_artifact_cannot_be_reexported_locally(
         self, conn, monkeypatch, tmp_path, state,

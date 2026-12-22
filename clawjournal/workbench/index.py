@@ -2546,6 +2546,34 @@ def _verified_antigravity_ownership(blob: dict[str, Any] | None, row: Mapping[st
     )
 
 
+def _widen_deferred_antigravity_scope(
+    conn: sqlite3.Connection, existing: Mapping[str, Any] | None, memberships: Any,
+) -> None:
+    """Keep exclusions effective for a row whose update was deferred.
+
+    A deferred update leaves the indexed row and its blob untouched, so the
+    row would otherwise keep only its old workspaces and stay shareable even
+    when the deferred evidence places the trace in an excluded project.
+    Record the union: no established workspace is dropped, and a newly named
+    one counts for exclusions. A compact row whose memberships no longer match
+    its blob also stops being Share-ready until its ownership is settled.
+    """
+    if existing is None:
+        return
+    stored = antigravity_project_memberships(existing["project_memberships"])
+    if not stored:
+        # A row without recorded workspaces is already treated as belonging
+        # to any excluded Antigravity project.
+        return
+    # The unknown-directory label is a placeholder, not a workspace to keep.
+    widened = stored | (antigravity_project_memberships(memberships) - {"antigravity:unknown"})
+    if widened != stored:
+        conn.execute(
+            "UPDATE sessions SET project_memberships = ? WHERE session_id = ?",
+            (json.dumps(sorted(widened)), existing["session_id"]),
+        )
+
+
 def session_matches_excluded_projects(
     session: dict[str, Any],
     excluded_projects: Collection[str] | None = None,
@@ -3820,6 +3848,26 @@ def upsert_sessions(
             (session_id,),
         ).fetchone()
         raw_source_path = session.get("raw_source_path")
+        if source == "antigravity" and session.get("_antigravity_full_log_unreadable"):
+            # Discovery-only marker: never part of the stored blob.
+            session = session.copy()
+            session.pop("_antigravity_full_log_unreadable", None)
+            if (
+                existing is not None
+                and existing["source"] == "antigravity"
+                and existing["raw_source_path"] is not None
+                and Path(existing["raw_source_path"]).name == "transcript_full.jsonl"
+            ):
+                # The full log is still there but could not be read in this
+                # scan. Replacing the indexed full-fidelity trace with the
+                # truncated compact one would change its revision and reset
+                # its review, then do so again once the log reads. Keep the
+                # row; a missing full log still falls back to the compact one.
+                logger.warning("Deferring compact Antigravity import while the indexed full log is unreadable")
+                _widen_deferred_antigravity_scope(conn, existing, memberships)
+                if deferred_session_ids is not None:
+                    deferred_session_ids.add(session_id)
+                continue
         if source == "antigravity" and session.get("_antigravity_ownership_unconfirmed"):
             # Only an already indexed root from a full log may corroborate a
             # compact root with exactly the same scope and no inferred parent.
@@ -3844,6 +3892,7 @@ def upsert_sessions(
             )
             if not indexed_root:
                 logger.warning("Deferring Antigravity import with unresolved compact ownership")
+                _widen_deferred_antigravity_scope(conn, existing, memberships)
                 if deferred_session_ids is not None:
                     deferred_session_ids.add(session_id)
                 continue
@@ -3871,6 +3920,7 @@ def upsert_sessions(
                 or (previous_parent and previous_parent != session.get("parent_session_id"))
             ):
                 logger.warning("Deferring compact Antigravity import with unconfirmed indexed ownership")
+                _widen_deferred_antigravity_scope(conn, existing, memberships)
                 if deferred_session_ids is not None:
                     deferred_session_ids.add(session_id)
                 continue

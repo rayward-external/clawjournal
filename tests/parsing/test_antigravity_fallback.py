@@ -509,9 +509,10 @@ def test_compact_child_retains_excluded_parent_membership(antigravity_home, mock
     assert session_matches_excluded_projects(rows[SESSION], ["antigravity:private"])
 
 
-def test_conflicting_inferred_parent_is_deferred(antigravity_home, mock_anonymizer):
+def _conflicting_variants(home):
+    """A full log that names a private parent beside a compact log that names none."""
     full = _transcript(
-        antigravity_home, "transcript_full.jsonl",
+        home, "transcript_full.jsonl",
         [
             _step(0, "SYSTEM", "SYSTEM_MESSAGE", f"<SYSTEM_MESSAGE>\n[Message] timestamp=now sender={PARENT} content=Read quartz\n</SYSTEM_MESSAGE>"),
             _step(1, "MODEL", "PLANNER_RESPONSE", "Quartz is 7."),
@@ -520,11 +521,60 @@ def test_conflicting_inferred_parent_is_deferred(antigravity_home, mock_anonymiz
     with full.open("a", encoding="utf-8") as output:
         output.write("{broken step\n")
     # This alternate log is inconsistent with the full log's recoverable ownership.
-    _transcript(antigravity_home, "transcript.jsonl", _turn("Public root", "Quartz is 7."))
+    _transcript(home, "transcript.jsonl", _turn("Public root", "Quartz is 7."))
+
+
+def test_conflicting_inferred_parent_is_deferred(antigravity_home, mock_anonymizer, caplog):
+    _add_safe_root(antigravity_home)
+    _conflicting_variants(antigravity_home)
     rows = _sessions(mock_anonymizer)
-    # A fallback must never drop the inferred private parent membership.
-    for row in rows:
-        assert "antigravity:private" in row["project_memberships"]
+    # A fallback must never drop the inferred private parent membership: the
+    # inconsistent conversation is held back. It must not hide the others.
+    assert [row["session_id"] for row in rows] == [SAFE]
+    assert "_antigravity_ownership_unconfirmed" not in rows[0]
+    assert f"Deferring Antigravity CLI conversation {SESSION}" in caplog.text
+    assert "disagree on ownership" in caplog.text
+
+
+def test_descendant_of_conflicting_conversation_is_held_back(
+    antigravity_home, mock_anonymizer, fallback_index,
+):
+    from clawjournal.workbench import index
+
+    child = "cccccccc-dddd-4eee-8fff-000000000000"
+    _add_safe_root(antigravity_home)
+    _conflicting_variants(antigravity_home)
+    # The unread conversation's own parent is unknown in this scan, so a
+    # subagent below it cannot establish which workspaces it belongs to.
+    with sqlite3.connect(antigravity_home / "conversation_summaries.db") as conn:
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?)", (child, json.dumps([]), SESSION),
+        )
+    _transcript(antigravity_home, "transcript_full.jsonl", _turn("Child prompt", "Child answer."), session=child)
+
+    rows = {row["session_id"]: row for row in _sessions(mock_anonymizer)}
+    assert set(rows) == {SAFE, child}
+    assert rows[child]["_antigravity_ownership_unconfirmed"] == "ancestry"
+    assert "_antigravity_ownership_unconfirmed" not in rows[SAFE]
+    index.upsert_sessions(fallback_index, list(rows.values()))
+    assert index.get_session_detail(fallback_index, child) is None
+    assert index.get_session_detail(fallback_index, SAFE) is not None
+
+
+def test_changing_conversation_does_not_defer_the_others(antigravity_home, mock_anonymizer, monkeypatch):
+    _add_safe_root(antigravity_home)
+    full = _transcript(antigravity_home, "transcript_full.jsonl", _turn("Read quartz", "full"))
+    _transcript(antigravity_home, "transcript.jsonl", _turn("Read quartz", "compact"))
+    original = parser._iter_jsonl
+    from clawjournal.raw_sources import RawSourceChanged
+
+    def changing_full(path, **kwargs):
+        if path == full and kwargs.get("strict"):
+            raise RawSourceChanged("synthetic concurrent rewrite")
+        yield from original(path, **kwargs)
+
+    monkeypatch.setattr(parser, "_iter_jsonl", changing_full)
+    assert [row["session_id"] for row in _sessions(mock_anonymizer)] == [SAFE]
 
 
 def test_no_usable_transcript_does_not_fabricate_session(antigravity_home, mock_anonymizer):
@@ -650,3 +700,134 @@ def test_index_accepts_compact_fallback_when_ownership_is_unchanged(
         assert after["project_memberships"] == ["antigravity:public"]
         assert "_antigravity_ownership_unconfirmed" not in after
 
+
+def test_unreadable_full_does_not_replace_indexed_full_trace(
+    antigravity_home, mock_anonymizer, fallback_index, monkeypatch,
+):
+    """A read error on a full log that still exists keeps the reviewed row."""
+    from clawjournal.workbench import index
+
+    full = _transcript(antigravity_home, "transcript_full.jsonl", _turn("Public root", "Full answer."))
+    compact = _transcript(antigravity_home, "transcript.jsonl", _turn("Public root", "Cut answer."))
+    index.upsert_sessions(fallback_index, _sessions(mock_anonymizer))
+    index.update_session(fallback_index, SESSION, status="approved")
+
+    def row():
+        return dict(fallback_index.execute("SELECT * FROM sessions WHERE session_id = ?", (SESSION,)).fetchone())
+
+    before = row()
+    assert before["raw_source_path"] == str(full)
+    blob_bytes = Path(before["blob_path"]).read_bytes()
+    open_file = Path.open
+
+    def deny_full(path, *args, **kwargs):
+        if path == full:
+            raise PermissionError("synthetic unreadable full transcript")
+        return open_file(path, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "open", deny_full)
+        proposed = _sessions(mock_anonymizer)
+    assert [candidate["raw_source_path"] for candidate in proposed] == [str(compact)]
+    assert proposed[0]["_antigravity_full_log_unreadable"] is True
+
+    deferred = set()
+    index.upsert_sessions(fallback_index, proposed, deferred_session_ids=deferred)
+    assert deferred == {SESSION}
+    assert row() == before
+    assert before["review_status"] == "approved"
+    assert Path(before["blob_path"]).read_bytes() == blob_bytes
+
+    # A readable full log is indexed as before; only a missing one falls back.
+    index.upsert_sessions(fallback_index, _sessions(mock_anonymizer))
+    assert row() == before
+    full.unlink()
+    deferred = set()
+    index.upsert_sessions(fallback_index, _sessions(mock_anonymizer), deferred_session_ids=deferred)
+    assert not deferred
+    assert row()["raw_source_path"] == str(compact)
+
+
+def test_unreadable_full_marker_is_not_stored_or_exported(
+    antigravity_home, mock_anonymizer, fallback_index, monkeypatch,
+):
+    from clawjournal.cli import _local_export_sessions
+    from clawjournal.workbench import index
+
+    _add_safe_root(antigravity_home)
+    _set_summary_parent(antigravity_home, SESSION, SAFE)
+    full = _transcript(antigravity_home, "transcript_full.jsonl", _turn("Public root", "Full answer."))
+    _transcript(antigravity_home, "transcript.jsonl", _turn("Public root", "Recovered answer."))
+    open_file = Path.open
+
+    def deny_full(path, *args, **kwargs):
+        if path == full:
+            raise PermissionError("synthetic unreadable full transcript")
+        return open_file(path, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "open", deny_full)
+        rows = _sessions(mock_anonymizer)
+    candidate = next(row for row in rows if row["session_id"] == SESSION)
+    assert candidate["_antigravity_full_log_unreadable"] is True
+    exported = {row["session_id"]: row for row in _local_export_sessions(rows, None)}
+    assert "_antigravity_full_log_unreadable" not in exported[SESSION]
+
+    # Nothing was indexed from the full log, so the compact trace is imported.
+    index.upsert_sessions(fallback_index, rows)
+    stored = fallback_index.execute("SELECT blob_path FROM sessions WHERE session_id = ?", (SESSION,)).fetchone()
+    blob = index._read_blob_for_revision(SESSION, stored["blob_path"])
+    assert "_antigravity_full_log_unreadable" not in blob
+    assert blob["_antigravity_compact_ownership_verified"] is True
+    assert "_antigravity_full_log_unreadable" not in index.get_session_detail(fallback_index, SESSION)
+
+
+def test_deferred_scope_change_cannot_leave_compact_trace_shareable(
+    antigravity_home, mock_anonymizer, fallback_index,
+):
+    """A deferred update still makes a newly named workspace count for exclusions."""
+    from clawjournal.workbench import index
+
+    _add_safe_root(antigravity_home)
+    _set_summary_parent(antigravity_home, SESSION, SAFE)
+    _transcript(antigravity_home, "transcript_full.jsonl", _turn("Private parent", "Private answer"), session=PARENT)
+    _transcript(antigravity_home, "transcript_full.jsonl", []).write_bytes(b"{corrupted\n")
+    _transcript(antigravity_home, "transcript.jsonl", _turn("Public root", "Recovered public answer."))
+    index.upsert_sessions(fallback_index, _sessions(mock_anonymizer))
+
+    def row():
+        return dict(fallback_index.execute("SELECT * FROM sessions WHERE session_id = ?", (SESSION,)).fetchone())
+
+    def share_ready(excluded):
+        ready = index.get_share_ready_stats(
+            fallback_index, include_unapproved=True, excluded_projects=excluded,
+        )
+        return {item["session_id"] for item in ready["sessions"]}
+
+    before = row()
+    assert set(json.loads(before["project_memberships"])) == {"antigravity:public", "antigravity:allowed"}
+    assert SESSION in share_ready(["antigravity:private"])
+    blob_bytes = Path(before["blob_path"]).read_bytes()
+
+    # The summary now places the conversation under the private parent. The
+    # compact update is deferred because it would drop the indexed scope.
+    _set_summary_parent(antigravity_home, SESSION, PARENT)
+    deferred = set()
+    index.upsert_sessions(fallback_index, _sessions(mock_anonymizer), deferred_session_ids=deferred)
+    assert deferred == {SESSION}
+    after = row()
+    assert set(json.loads(after["project_memberships"])) == {
+        "antigravity:public", "antigravity:allowed", "antigravity:private",
+    }
+    assert {key: value for key, value in after.items() if key != "project_memberships"} == {
+        key: value for key, value in before.items() if key != "project_memberships"
+    }
+    assert Path(after["blob_path"]).read_bytes() == blob_bytes
+    assert index.session_matches_excluded_projects(after, ["antigravity:private"])
+    assert SESSION not in share_ready(["antigravity:private"])
+    # Its blob no longer describes the indexed scope, so it is not offered at all.
+    assert SESSION not in share_ready(None)
+
+    # Repeating the scan is stable.
+    index.upsert_sessions(fallback_index, _sessions(mock_anonymizer))
+    assert row() == after

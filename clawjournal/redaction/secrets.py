@@ -775,19 +775,35 @@ def _custom_literal_spans(
 
     # Scope the flag to the literal. With a global IGNORECASE flag, the ASCII
     # classes in the lookarounds also match Unicode I/S/K case equivalents.
-    literal = rf"(?i:{re.escape(target)})"
+    escaped = re.escape(target)
+    bounded = rf"(?<![A-Za-z0-9_])(?i:{escaped})(?![A-Za-z0-9_])"
     if word_boundary:
-        literal = rf"(?<![A-Za-z0-9_]){literal}(?![A-Za-z0-9_])"
-    matches = list(re.finditer(literal, text))
-    if not matches:
+        patterns = [bounded]
+    elif len(target) < 4:
+        # A three-character literal without a boundary also sits inside
+        # ordinary words ("Tim" in "timeout", "Min" in "gemini"). Keep the
+        # exact-case substring match it always had, and add case variants
+        # only where they stand alone.
+        patterns = [escaped, bounded]
+    else:
+        patterns = [rf"(?i:{escaped})"]
+    found: list[tuple[int, int]] = []
+    for start, end in sorted({m.span() for pattern in patterns for m in re.finditer(pattern, text)}):
+        # The two short-literal patterns can pick overlapping occurrences;
+        # callers need disjoint spans. Adjacent matches stay separate.
+        if found and start < found[-1][1]:
+            found[-1] = (found[-1][0], max(end, found[-1][1]))
+        else:
+            found.append((start, end))
+    if not found:
         return []
     placeholders = [m.span() for m in _REDACTION_PLACEHOLDER_PATTERN.finditer(text)]
     # An explicit literal adjacent to a marker is still eligible; only matches
     # wholly inside a canonical marker are already redacted.
     return [
-        (m.start(), m.end(), "[REDACTED_CUSTOM]")
-        for m in matches
-        if not contains_span(placeholders, m.start(), m.end())
+        (start, end, "[REDACTED_CUSTOM]")
+        for start, end in found
+        if not contains_span(placeholders, start, end)
     ]
 
 

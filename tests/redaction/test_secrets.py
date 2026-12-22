@@ -397,9 +397,27 @@ class TestRedactCustomStrings:
         assert count == 3
 
     def test_three_character_custom_literal_keeps_substring_behavior(self):
-        result, count = redact_custom_strings("fooABC bar abc", ["abc"])
-        assert result == "foo[REDACTED_CUSTOM] bar [REDACTED_CUSTOM]"
-        assert count == 2
+        # The exact-case literal still matches as a substring. A case variant
+        # is only removed where it stands alone, not inside another word.
+        result, count = redact_custom_strings("fooabc fooABC bar ABC abc", ["abc"])
+        assert result == "foo[REDACTED_CUSTOM] fooABC bar [REDACTED_CUSTOM] [REDACTED_CUSTOM]"
+        assert count == 3
+
+    def test_three_character_name_does_not_blank_ordinary_words(self):
+        text = "set timeout and estimate runtime for tim, TIM and Tim; model gemini-4-neon-low"
+        result, count = redact_custom_strings(text, ["Tim", "Min"])
+        assert result == (
+            "set timeout and estimate runtime for [REDACTED_CUSTOM], [REDACTED_CUSTOM] "
+            "and [REDACTED_CUSTOM]; model gemini-4-neon-low"
+        )
+        assert count == 3
+
+    def test_three_character_literal_spans_never_overlap(self):
+        # The exact-case and the standalone case-variant match start at
+        # different offsets here and share one character.
+        result, count = redact_custom_strings("A-a-a", ["a-a"])
+        assert result == "[REDACTED_CUSTOM]"
+        assert count == 1
 
     def test_already_redacted_placeholder_remains_after_case_variant_matching(self):
         result, count = redact_custom_strings(

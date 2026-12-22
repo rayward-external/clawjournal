@@ -3433,9 +3433,7 @@ def finalize_share_export_for_upload(
     return None, manifest
 
 
-def _redaction_settings_fingerprint(
-    settings: dict[str, Any], *, legacy_custom_matching: bool = False,
-) -> str:
+def _redaction_settings_fingerprint(settings: dict[str, Any]) -> str:
     """Stable hash of the settings that shape an exported bundle.
 
     A finalized export is a point-in-time artifact, but it must only be reused
@@ -3471,7 +3469,7 @@ def _redaction_settings_fingerprint(
     # A pre-fix finalized draft can still contain case variants even with
     # unchanged settings. Version only the policy that changed, so shares
     # with no configured literals keep their existing fingerprints.
-    if payload["custom_strings"] and not legacy_custom_matching:
+    if payload["custom_strings"]:
         payload["custom_matching_version"] = 1
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True).encode("utf-8")
@@ -3555,7 +3553,6 @@ def _load_finalized_share_export(
     ai_pii: bool | None = None,
     ai_backend: str | None = None,
     expected_fingerprint: str | None = None,
-    expected_legacy_fingerprint: str | None = None,
     expected_lineage: dict[str, tuple[str, str | None]] | None = None,
     antigravity_session_ids: set[str] | None = None,
 ) -> tuple[Path, dict[str, Any]] | None:
@@ -3637,10 +3634,6 @@ def _load_finalized_share_export(
     if (
         expected_fingerprint is not None
         and manifest.get("redaction_settings_fingerprint") != expected_fingerprint
-        and (
-            expected_legacy_fingerprint is None
-            or manifest.get("redaction_settings_fingerprint") != expected_legacy_fingerprint
-        )
     ):
         # Settings (allowlist / custom strings / excluded projects / blocked
         # domains / source scope) changed since this export was sealed. Force a
@@ -3705,14 +3698,12 @@ def _prepare_share_export_for_upload(
         # settings changed since seal, so we never reuse stale-redacted bytes.
         # A cache miss still finalizes with effective_ai_pii below.
         cache_lookup_started = time.perf_counter()
-        # Completed submissions may be read from their existing cache for
-        # local history. The previous matcher fingerprint is valid only for
-        # this immutable history, never for another upload.
-        legacy_fingerprint = None
-        if completed:
-            legacy_fingerprint = _redaction_settings_fingerprint(
-                settings, legacy_custom_matching=True,
-            )
+        # A completed submission is immutable local history: it is read from
+        # its existing cache whatever the settings are now, because it is
+        # never rebuilt. Settings edited after the receipt (redaction strings,
+        # exclusions, allowlist) therefore cannot make the archive the user
+        # already sent unreadable. Both upload paths compare the artifact's
+        # fingerprint with the current settings again before any egress.
         expected_lineage = {
             str(session["session_id"]): (
                 str(session["share_content_revision"]),
@@ -3720,14 +3711,18 @@ def _prepare_share_export_for_upload(
             )
             for session in current_share["sessions"]
             if session.get("share_content_revision")
-            and not session_matches_excluded_projects(session, settings.get("excluded_projects"))
+            and (
+                completed
+                or not session_matches_excluded_projects(
+                    session, settings.get("excluded_projects")
+                )
+            )
         }
         cached = _load_finalized_share_export(
             share_id,
             ai_pii=ai_pii_review_enabled,
             ai_backend=(ai_pii_backend if ai_pii_review_enabled else None),
-            expected_fingerprint=settings_fingerprint,
-            expected_legacy_fingerprint=legacy_fingerprint,
+            expected_fingerprint=None if completed else settings_fingerprint,
             expected_lineage=expected_lineage,
             antigravity_session_ids=None if completed else {
                 str(session["session_id"]) for session in current_share["sessions"]
@@ -4002,8 +3997,9 @@ def upload_share_to_self_hosted_ingest(
             if session.get("source") == "antigravity"
         })
     ):
-        # A completed cache might be readable for local history under the
-        # old fingerprint. Even an explicit force must not send it again.
+        # A completed cache stays readable for local history whatever its
+        # fingerprint. Even an explicit force must not send it again unless
+        # it was finalized under the current settings and guards.
         return {"error": "The finalized artifact uses an outdated redaction policy.", "status": 409}
 
     sessions_file = export_dir / "sessions.jsonl"
