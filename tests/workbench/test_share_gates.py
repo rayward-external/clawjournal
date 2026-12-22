@@ -598,6 +598,31 @@ def _mock_gate_engines(monkeypatch, *, bl_passes=None, th_passes=None):
     return calls
 
 
+def _legacy_custom_matching_fingerprint(settings):
+    """Reproduce the fingerprint written before configured literals matched case."""
+    from hashlib import sha256
+
+    old_keys = (
+        "custom_strings", "extra_usernames", "excluded_projects", "blocked_domains",
+        "allowlist_entries", "source_filter", "enabled_findings_engines",
+    )
+    payload = {
+        key: sorted(json.dumps(item, sort_keys=True, default=str)
+                    for item in settings.get(key, []) or [])
+        for key in old_keys
+    }
+    return sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def test_custom_matching_fingerprint_without_literals_is_unchanged():
+    from clawjournal.workbench.daemon import _redaction_settings_fingerprint
+
+    settings = {"custom_strings": [], "blocked_domains": ["example.invalid"]}
+    assert _redaction_settings_fingerprint(settings) == _legacy_custom_matching_fingerprint(
+        settings
+    )
+
+
 class TestSecretScanGate:
     """The post-redaction secret-scan gate is mandatory on every share
     export. Tier semantics: TruffleHog-verified → block; private-key
@@ -617,6 +642,331 @@ class TestSecretScanGate:
         conn.commit()
         share_id = create_share(conn, ["sess-1"], note="t")
         return share_id, get_share(conn, share_id)
+
+    @pytest.mark.parametrize("settings_source", ["config", "policy"])
+    def test_custom_case_variants_removed_in_finalized_share_zip(
+        self, conn, monkeypatch, tmp_path, settings_source,
+    ):
+        from zipfile import ZipFile
+        from clawjournal.workbench import daemon
+        from clawjournal.workbench.index import add_policy, get_effective_share_settings
+
+        monkeypatch.setattr(daemon, "CONFIG_DIR", tmp_path)
+        calls = _mock_gate_engines(monkeypatch)
+        marker = "CJ-T12-PERSONAL-ALPHA"
+        session = _settled_session("custom-zip", content=marker.lower())
+        session["display_title"] = marker.title()
+        session["messages"][0]["thinking"] = marker.title()
+        session["messages"][0]["tool_uses"] = [
+            {"tool": "Read", "input": {"note": [marker.lower()]}, "output": marker}
+        ]
+        upsert_sessions(conn, [session])
+        config = {}
+        if settings_source == "config":
+            config["redact_strings"] = [marker]
+        else:
+            add_policy(conn, "redact_string", marker)
+        settings = get_effective_share_settings(conn, config)
+        share_id = create_share(conn, ["custom-zip"])
+        export_dir, manifest, error = daemon._prepare_share_export_for_upload(
+            conn, share_id, get_share(conn, share_id), settings,
+            reuse_finalized=True, ai_pii_review_enabled=False,
+        )
+        assert error is None
+        assert not manifest.get("blocked")
+        zip_path, _ = daemon._finalized_share_zip(export_dir)
+        with ZipFile(zip_path) as archive:
+            row = json.loads(archive.read("sessions.jsonl"))
+        assert row["display_title"] == "[REDACTED_CUSTOM]"
+        assert row["messages"][0]["content"] == "[REDACTED_CUSTOM]"
+        assert row["messages"][0]["thinking"] == "[REDACTED_CUSTOM]"
+        tool = row["messages"][0]["tool_uses"][0]
+        assert tool["input"]["note"] == ["[REDACTED_CUSTOM]"]
+        assert tool["output"] == "[REDACTED_CUSTOM]"
+        assert calls == {"bl": 2, "th": 2}
+
+    def _legacy_custom_draft(self, conn, monkeypatch, tmp_path):
+        """Build a synthetic pre-fix cache with the mixed-case literal still present."""
+        from clawjournal.workbench import daemon
+        from clawjournal.workbench.index import get_effective_share_settings
+
+        monkeypatch.setattr(daemon, "CONFIG_DIR", tmp_path)
+        calls = _mock_gate_engines(monkeypatch)
+        marker = "CJ-T12-PERSONAL-ALPHA"
+        session = _settled_session("legacy-custom", content=marker.lower())
+        upsert_sessions(conn, [session])
+        share_id = create_share(conn, ["legacy-custom"])
+        # The old implementation did not redact the lower-case variant. An
+        # export without a custom rule produces the same old session bytes.
+        settings = get_effective_share_settings(conn, {"redact_strings": [marker]})
+        export_dir, manifest, error = daemon._prepare_share_export_for_upload(
+            conn, share_id, get_share(conn, share_id),
+            dict(settings, custom_strings=[]),
+            ai_pii_review_enabled=False,
+        )
+        assert error is None
+        manifest["redaction_settings_fingerprint"] = _legacy_custom_matching_fingerprint(
+            settings
+        )
+        (export_dir / "manifest.json").write_text(json.dumps(manifest))
+        prior_payload = (export_dir / "sessions.jsonl").read_bytes()
+        assert marker.lower().encode() in prior_payload
+        return share_id, settings, export_dir, prior_payload, calls
+
+    def test_legacy_custom_matching_cache_regenerates_mutable_draft(
+        self, conn, monkeypatch, tmp_path,
+    ):
+        from clawjournal.workbench import daemon
+
+        share_id, settings, export_dir, prior_payload, calls = self._legacy_custom_draft(
+            conn, monkeypatch, tmp_path
+        )
+        rebuilt_dir, manifest, error = daemon._prepare_share_export_for_upload(
+            conn, share_id, get_share(conn, share_id), settings,
+            reuse_finalized=True, ai_pii_review_enabled=False,
+        )
+        assert error is None
+        assert rebuilt_dir == export_dir
+        new_payload = (rebuilt_dir / "sessions.jsonl").read_bytes()
+        assert new_payload != prior_payload
+        assert json.loads(new_payload)["messages"][0]["content"] == "[REDACTED_CUSTOM]"
+        assert manifest["redaction_settings_fingerprint"] != _legacy_custom_matching_fingerprint(
+            settings
+        )
+        assert calls == {"bl": 4, "th": 4}
+
+        cached_dir, cached_manifest, cached_error = daemon._prepare_share_export_for_upload(
+            conn, share_id, get_share(conn, share_id), settings,
+            reuse_finalized=True, ai_pii_review_enabled=False,
+        )
+        assert cached_error is None
+        assert cached_dir == rebuilt_dir
+        assert cached_manifest == manifest
+        assert calls == {"bl": 4, "th": 4}
+
+    @pytest.mark.parametrize("protected_state", ["completed", "sealed", "submitting"])
+    def test_legacy_custom_matching_cache_preserves_completed_and_pending_bytes(
+        self, conn, monkeypatch, tmp_path, protected_state,
+    ):
+        from hashlib import sha256
+        from clawjournal.workbench import daemon
+
+        share_id, settings, export_dir, prior_payload, calls = self._legacy_custom_draft(
+            conn, monkeypatch, tmp_path
+        )
+        prior_manifest = (export_dir / "manifest.json").read_bytes()
+        zip_path, _ = daemon._finalized_share_zip(export_dir)
+        prior_zip = zip_path.read_bytes()
+        if protected_state == "completed":
+            conn.execute(
+                "UPDATE shares SET status='shared', shared_at=?, hosted_receipt_id=?, "
+                "bundle_hash=? WHERE share_id=?",
+                ("2026-01-01", "synthetic-receipt", sha256(prior_payload).hexdigest(), share_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE shares SET submission_channel='auto_weekly', submission_state=?, "
+                "sealed_artifact_path=?, sealed_artifact_sha256=? WHERE share_id=?",
+                (protected_state, str(zip_path), sha256(prior_zip).hexdigest(), share_id),
+            )
+        conn.commit()
+        reused_dir, _manifest, error = daemon._prepare_share_export_for_upload(
+            conn, share_id, get_share(conn, share_id), settings,
+            reuse_finalized=True, ai_pii_review_enabled=False,
+        )
+        if protected_state == "completed":
+            assert error is None
+            assert reused_dir == export_dir
+        else:
+            assert error is not None and error["status"] == 409
+            assert reused_dir is None
+        assert (export_dir / "sessions.jsonl").read_bytes() == prior_payload
+        assert (export_dir / "manifest.json").read_bytes() == prior_manifest
+        assert zip_path.read_bytes() == prior_zip
+        assert calls == {"bl": 2, "th": 2}
+
+    @pytest.mark.parametrize("state", ["sealed", "submitting"])
+    def test_pending_recurring_artifact_cannot_be_reexported_locally(
+        self, conn, monkeypatch, tmp_path, state,
+    ):
+        from hashlib import sha256
+        from clawjournal.workbench import daemon
+
+        share_id, settings, export_dir, prior_payload, calls = self._legacy_custom_draft(
+            conn, monkeypatch, tmp_path
+        )
+        prior_manifest = (export_dir / "manifest.json").read_bytes()
+        zip_path, _ = daemon._finalized_share_zip(export_dir)
+        prior_zip = zip_path.read_bytes()
+        conn.execute(
+            "UPDATE shares SET submission_channel='auto_weekly', submission_state=?, "
+            "sealed_artifact_path=?, sealed_artifact_sha256=? WHERE share_id=?",
+            (state, str(zip_path), sha256(prior_zip).hexdigest(), share_id),
+        )
+        conn.commit()
+        share = get_share(conn, share_id)
+        _, result = export_share_to_disk(
+            conn, share_id, share, custom_strings=settings["custom_strings"],
+            copy_completed_artifact=True,
+        )
+        assert result.get("blocked") is True
+        assert result.get("block_reason") == "pending_recurring_submission"
+        assert get_share(conn, share_id) == share
+        assert (export_dir / "sessions.jsonl").read_bytes() == prior_payload
+        assert (export_dir / "manifest.json").read_bytes() == prior_manifest
+        assert zip_path.read_bytes() == prior_zip
+        assert calls == {"bl": 2, "th": 2}
+
+    @pytest.mark.parametrize("missing_marker", [
+        "antigravity_model_privacy_version", "antigravity_ownership_verified",
+    ])
+    def test_antigravity_guards_invalidate_old_unsubmitted_cache(
+        self, conn, monkeypatch, tmp_path, missing_marker,
+    ):
+        from clawjournal.workbench import daemon
+        from clawjournal.workbench.index import get_effective_share_settings
+
+        monkeypatch.setattr(daemon, "CONFIG_DIR", tmp_path)
+        calls = _mock_gate_engines(monkeypatch)
+        marker = "CJ-T12-PERSONAL-ALPHA"
+        session = _settled_session("legacy-agy-model", content="public synthetic prompt")
+        session.update(source="antigravity", model=marker.lower(),
+                       project_memberships=["antigravity:demo"])
+        session["messages"].append({"role": "assistant", "content": "reply",
+                                    "extra": {"antigravity_model": marker.lower()}})
+        upsert_sessions(conn, [session])
+        share_id = create_share(conn, ["legacy-agy-model"])
+        settings = get_effective_share_settings(conn, {"redact_strings": [marker]})
+        export_dir, manifest, error = daemon._prepare_share_export_for_upload(
+            conn, share_id, get_share(conn, share_id), dict(settings, custom_strings=[]),
+            reuse_finalized=True, ai_pii_review_enabled=False,
+        )
+        assert error is None
+        # Phase 3 cached the newly exported metadata without custom literal
+        # checks even when its configured-literal fingerprint was current.
+        manifest["redaction_settings_fingerprint"] = daemon._redaction_settings_fingerprint(settings)
+        manifest.update(antigravity_model_privacy_version=1, antigravity_ownership_verified=True)
+        manifest.pop(missing_marker)
+        (export_dir / "manifest.json").write_text(json.dumps(manifest))
+        assert marker.lower().encode() in (export_dir / "sessions.jsonl").read_bytes()
+
+        _, current_manifest, error = daemon._prepare_share_export_for_upload(
+            conn, share_id, get_share(conn, share_id), settings,
+            reuse_finalized=True, ai_pii_review_enabled=False,
+        )
+        assert error is None
+        assert marker.lower().encode() not in (export_dir / "sessions.jsonl").read_bytes()
+        assert current_manifest["antigravity_model_privacy_version"] == 1
+        assert current_manifest["antigravity_ownership_verified"] is True
+        assert calls == {"bl": 4, "th": 4}
+
+    @pytest.mark.parametrize("route,state", [
+        ("hosted", "sealed"), ("hosted", "submitting"),
+        ("self_hosted", "sealed"), ("self_hosted", "submitting"),
+        ("self_hosted", "completed"),
+    ])
+    def test_legacy_custom_matching_artifact_cannot_post_via_manual_route(
+        self, conn, monkeypatch, tmp_path, route, state,
+    ):
+        from email.parser import BytesParser
+        from email.policy import default
+        from hashlib import sha256
+        from io import BytesIO
+        from zipfile import ZipFile
+        from clawjournal.workbench import daemon
+
+        share_id, settings, export_dir, prior_payload, calls = self._legacy_custom_draft(
+            conn, monkeypatch, tmp_path
+        )
+        if route == "self_hosted":
+            # Legacy CLI ingest supplied its settings directly, with no
+            # enabled_findings_engines entry in the old fingerprint.
+            settings["enabled_findings_engines"] = []
+            manifest_file = export_dir / "manifest.json"
+            manifest = json.loads(manifest_file.read_bytes())
+            manifest["redaction_settings_fingerprint"] = _legacy_custom_matching_fingerprint(
+                settings
+            )
+            manifest_file.write_text(json.dumps(manifest))
+        prior_manifest = (export_dir / "manifest.json").read_bytes()
+        zip_path, _ = daemon._finalized_share_zip(export_dir)
+        prior_zip = zip_path.read_bytes()
+        if state == "completed":
+            conn.execute(
+                "UPDATE shares SET status='shared', shared_at=?, bundle_hash=? WHERE share_id=?",
+                ("2026-01-01", sha256(prior_payload).hexdigest(), share_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE shares SET submission_channel='auto_weekly', submission_state=?, "
+                "sealed_artifact_path=?, sealed_artifact_sha256=? WHERE share_id=?",
+                (state, str(zip_path), sha256(prior_zip).hexdigest(), share_id),
+            )
+        conn.commit()
+        before = get_share(conn, share_id)
+        monkeypatch.setattr(daemon, "load_config", lambda: {"redact_strings": settings["custom_strings"]})
+        monkeypatch.setattr(daemon, "_ensure_hosted_upload_token", lambda: ("synthetic@example.invalid", "synthetic"))
+        monkeypatch.setattr(daemon, "_ensure_self_hosted_upload_credentials", lambda: ("synthetic@example.invalid", "synthetic"))
+        monkeypatch.setattr(daemon, "_SHARE_INGEST_URL", "https://synthetic.invalid")
+        monkeypatch.setattr(daemon, "_fetch_hosted_share_capabilities", lambda: {"submissions_open": True})
+        monkeypatch.setattr(daemon, "_synchronize_manual_share_lineage", lambda *args, **kwargs: {"supported": False})
+        posts_with_unredacted_literal = []
+
+        def inspect_post(req, **kwargs):
+            message = BytesParser(policy=default).parsebytes(
+                ("Content-Type: " + req.get_header("Content-type") + "\r\n\r\n").encode()
+                + req.data
+            )
+            parts = {part.get_param("name", header="content-disposition"):
+                     part.get_payload(decode=True) for part in message.iter_parts()}
+            if route == "hosted":
+                with ZipFile(BytesIO(parts["bundle"])) as archive:
+                    payload = archive.read("sessions.jsonl")
+            else:
+                payload = parts["sessions"]
+            posts_with_unredacted_literal.append(b"cj-t12-personal-alpha" in payload)
+            raise OSError("synthetic transport stop, no network")
+
+        monkeypatch.setattr(daemon.urllib.request, "urlopen", inspect_post)
+        if route == "hosted":
+            result = daemon.submit_share_to_hosted(
+                conn, share_id, settings=settings, accept_terms=True,
+                ownership_certification=True, consent_version="synthetic",
+                retention_policy_version="synthetic", ai_pii_review_enabled=False,
+            )
+        else:
+            result = daemon.upload_share_to_self_hosted_ingest(
+                conn, share_id, force=state == "completed",
+                custom_strings=settings["custom_strings"],
+                source_filter=settings.get("source_filter"),
+            )
+        assert posts_with_unredacted_literal == []
+        assert result.get("status") == 409
+        assert get_share(conn, share_id) == before
+        assert (export_dir / "sessions.jsonl").read_bytes() == prior_payload
+        assert (export_dir / "manifest.json").read_bytes() == prior_manifest
+        assert zip_path.read_bytes() == prior_zip
+        assert calls == {"bl": 2, "th": 2}
+
+    def test_legacy_custom_matching_cache_rebuild_respects_stale_revision(
+        self, conn, monkeypatch, tmp_path,
+    ):
+        from clawjournal.workbench import daemon
+
+        share_id, settings, export_dir, prior_payload, calls = self._legacy_custom_draft(
+            conn, monkeypatch, tmp_path
+        )
+        prior_manifest = (export_dir / "manifest.json").read_bytes()
+        upsert_sessions(conn, [_settled_session("legacy-custom", content="new revision")])
+        _dir, _manifest, error = daemon._prepare_share_export_for_upload(
+            conn, share_id, get_share(conn, share_id), settings,
+            reuse_finalized=True, ai_pii_review_enabled=False,
+        )
+        assert error is not None
+        assert error["block_reason"] == "revision_conflict"
+        assert (export_dir / "sessions.jsonl").read_bytes() == prior_payload
+        assert (export_dir / "manifest.json").read_bytes() == prior_manifest
+        assert calls == {"bl": 2, "th": 2}
 
     def _status(self, conn, share_id):
         return conn.execute(

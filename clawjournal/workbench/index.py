@@ -31,7 +31,7 @@ from ..config import (
     source_scope_sources,
 )
 from ..paths import ensure_install_files
-from ..pricing import estimate_cost
+from ..pricing import ANTIGRAVITY_UNPRICED_MODELS, estimate_cost
 from ..session_titles import append_fork_title_suffix
 
 logger = logging.getLogger(__name__)
@@ -2528,11 +2528,31 @@ def antigravity_project_memberships(value: Any) -> set[str]:
     return set(value)
 
 
+def _antigravity_compact_source(session: Mapping[str, Any]) -> bool:
+    path = session.get("raw_source_path")
+    return (
+        session.get("source") == "antigravity" and isinstance(path, (str, Path))
+        and Path(path).name == "transcript.jsonl"
+    )
+
+
+def _verified_antigravity_ownership(blob: dict[str, Any] | None, row: Mapping[str, Any]) -> bool:
+    # The local proof must describe the selected trace and its indexed scope.
+    return bool(
+        blob and blob.get("_antigravity_compact_ownership_verified") is True
+        and all(blob.get(key) == row.get(key) for key in ("session_id", "source", "raw_source_path", "project", "parent_session_id"))
+        and antigravity_project_memberships(blob.get("project_memberships"))
+        == antigravity_project_memberships(row.get("project_memberships"))
+    )
+
+
 def session_matches_excluded_projects(
     session: dict[str, Any],
     excluded_projects: Collection[str] | None = None,
 ) -> bool:
     """Return True when a session belongs to an excluded project."""
+    if session.get("source") == "antigravity" and session.get("_antigravity_ownership_unconfirmed"):
+        return True
     if not excluded_projects:
         return False
 
@@ -2952,9 +2972,14 @@ def apply_share_redactions(
     from ..redaction.anonymizer import Anonymizer
     from ..redaction.normalize import strip_terminal_control_sequences
     from ..redaction.secrets import apply_findings_to_blob
+    from ..parsing.widened import (
+        antigravity_model_metadata, iter_antigravity_model_fields,
+        qualify_redacted_antigravity_models,
+    )
 
     total_redactions = 0
     redaction_log: list[dict[str, Any]] = []
+    model_metadata = antigravity_model_metadata(session)
 
     # Normalize terminal control sequences (ANSI colors, cursor moves, stray
     # control bytes) out of all text up front. They are rendering noise, not
@@ -2991,6 +3016,9 @@ def apply_share_redactions(
 
     if custom_strings:
         custom_total = 0
+        for container, key, _ in iter_antigravity_model_fields(session):
+            container[key], count = _redact_custom_strings_in_value(container[key], custom_strings)
+            custom_total += count
         for field in ("display_title", "project", "git_branch"):
             if session.get(field):
                 session[field], count = _redact_custom_strings_in_value(
@@ -3036,6 +3064,14 @@ def apply_share_redactions(
     if domain_patterns:
         domain_total = 0
         domain_log: list[dict[str, Any]] = []
+        for container, key, message_index in iter_antigravity_model_fields(session):
+            container[key], count, entries = _redact_blocked_domains_in_value(
+                container[key], domain_patterns,
+                field="model" if message_index is None else "extra.antigravity_model",
+                message_index=message_index,
+            )
+            domain_total += count
+            domain_log.extend(entries)
 
         for field in ("display_title", "project", "git_branch"):
             if session.get(field):
@@ -3090,6 +3126,9 @@ def apply_share_redactions(
         redaction_log.extend(domain_log)
 
     anonymizer = Anonymizer(extra_usernames=extra_usernames)
+    for container, key, _ in iter_antigravity_model_fields(session):
+        if isinstance(container[key], str):
+            container[key] = anonymizer.text(container[key])
     for field in ("display_title", "project", "git_branch"):
         if session.get(field):
             session[field] = _transform_nested_strings(session[field], anonymizer.text)
@@ -3106,6 +3145,7 @@ def apply_share_redactions(
                     )
 
     _apply_to_ai_text(session, lambda text, _label: anonymizer.text(text))
+    qualify_redacted_antigravity_models(session, model_metadata)
 
     session_id = str(session.get("session_id") or "")
     if not session_id:
@@ -3294,9 +3334,15 @@ def _resolve_estimated_cost(
     dashboard totals stay stable. Ongoing sessions recompute as they grow. A
     completed session whose zero cost came from zeroed parser token stats gets
     one narrow exception when a later parse recovers non-zero token counts.
+    Antigravity also reprices when the parser corrects its model attribution.
     """
+    if model in ANTIGRAVITY_UNPRICED_MODELS:
+        return None
     if existing is not None:
         preserved_cost = existing["estimated_cost_usd"]
+        corrected_antigravity_model = (
+            existing["source"] == "antigravity" and existing["model"] != model
+        )
         recovered_zeroed_tokens = (
             preserved_cost == 0.0
             and all(
@@ -3322,6 +3368,7 @@ def _resolve_estimated_cost(
             preserved_cost is not None
             and end_time is not None
             and not recovered_zeroed_tokens
+            and not corrected_antigravity_model
         ):
             return preserved_cost
 
@@ -3637,6 +3684,7 @@ def upsert_sessions(
     sessions: list[dict[str, Any]],
     *,
     stats: dict[str, int] | None = None,
+    deferred_session_ids: set[str] | None = None,
 ) -> int:
     """Index parsed sessions into the database.
 
@@ -3648,6 +3696,8 @@ def upsert_sessions(
     previously exist in the index). When ``stats`` is provided, it is filled
     with ``inserted``, ``updated`` (content revision changed), and
     ``unchanged`` counts without changing the legacy integer return value.
+    Deferred compact Antigravity sessions are added to ``deferred_session_ids``
+    if supplied, so the caller can skip rebuilding findings for their old rows.
     """
     counts = {"inserted": 0, "updated": 0, "unchanged": 0}
     if stats is not None:
@@ -3769,6 +3819,61 @@ def upsert_sessions(
             "SELECT * FROM sessions WHERE session_id = ?",
             (session_id,),
         ).fetchone()
+        raw_source_path = session.get("raw_source_path")
+        if source == "antigravity" and session.get("_antigravity_ownership_unconfirmed"):
+            # Only an already indexed root from a full log may corroborate a
+            # compact root with exactly the same scope and no inferred parent.
+            # Neither a fresh row nor unresolved ancestor evidence is safe to
+            # index. Keep previous bytes and controls intact when deferring.
+            indexed_root = (
+                session["_antigravity_ownership_unconfirmed"] == "root"
+                and existing is not None
+                and existing["source"] == "antigravity"
+                and existing["raw_source_path"] is not None
+                and (
+                    Path(existing["raw_source_path"]).name == "transcript_full.jsonl"
+                    or _verified_antigravity_ownership(
+                        _read_blob_for_revision(session_id, existing["blob_path"]), dict(existing),
+                    )
+                )
+                and not existing["parent_session_id"]
+                and not session.get("parent_session_id")
+                and antigravity_project_memberships(existing["project_memberships"])
+                == antigravity_project_memberships(memberships)
+                and bool(antigravity_project_memberships(memberships))
+            )
+            if not indexed_root:
+                logger.warning("Deferring Antigravity import with unresolved compact ownership")
+                if deferred_session_ids is not None:
+                    deferred_session_ids.add(session_id)
+                continue
+            session = session.copy()
+            session.pop("_antigravity_ownership_unconfirmed", None)
+            session["_antigravity_compact_ownership_verified"] = True
+        if (
+            existing is not None
+            and source == "antigravity"
+            and existing["source"] == "antigravity"
+            and isinstance(raw_source_path, (str, Path))
+            and Path(raw_source_path).name == "transcript.jsonl"
+        ):
+            # An unreadable full log can leave a stale compact log as the
+            # only candidate. Do not let it drop already established
+            # workspace or parent ownership, which may enforce exclusions.
+            previous_memberships = antigravity_project_memberships(existing["project_memberships"])
+            if existing["project"].startswith("antigravity:"):
+                previous_memberships.add(existing["project"])
+            previous_memberships.discard("antigravity:unknown")
+            current_memberships = antigravity_project_memberships(memberships)
+            previous_parent = existing["parent_session_id"]
+            if (
+                not previous_memberships.issubset(current_memberships)
+                or (previous_parent and previous_parent != session.get("parent_session_id"))
+            ):
+                logger.warning("Deferring compact Antigravity import with unconfirmed indexed ownership")
+                if deferred_session_ids is not None:
+                    deferred_session_ids.add(session_id)
+                continue
         is_new = existing is None
         content_updated = (
             existing is not None
@@ -4721,6 +4826,8 @@ def get_session_detail(conn: sqlite3.Connection, session_id: str) -> dict[str, A
     # Load messages from blob
     blob_data = _read_blob_for_revision(session_id, result.get("blob_path"))
     result["messages"] = blob_data.get("messages", []) if blob_data else []
+    if _verified_antigravity_ownership(blob_data, result):
+        result["_antigravity_compact_ownership_verified"] = True
 
     # Parse JSON fields
     for field in (
@@ -8411,6 +8518,7 @@ def get_share_ready_stats(
         f" s.input_tokens, s.output_tokens, ({_OUTCOME_NORMALIZE_SQL}) as outcome_badge, s.client_origin,"
         " s.runtime_channel, s.start_time, s.review_status, s.hold_state, s.embargo_until,"
         " s.content_revision AS revision_hash,"
+        " s.raw_source_path, s.blob_path, s.parent_session_id,"
         " COALESCE(s.logical_session_id, s.session_id) AS logical_session_id,"
         " COALESCE(s.logical_revision, s.content_revision) AS logical_revision,"
         " s.segment_index, s.segment_reason, s.segment_sealed,"
@@ -8437,7 +8545,7 @@ def get_share_ready_stats(
             "user_messages", "assistant_messages", "tool_uses", "input_tokens",
             "output_tokens", "outcome_badge", "client_origin", "runtime_channel",
              "start_time", "review_status", "hold_state", "embargo_until",
-             "revision_hash", "logical_session_id", "logical_revision",
+             "revision_hash", "raw_source_path", "blob_path", "parent_session_id", "logical_session_id", "logical_revision",
              "segment_index", "segment_reason", "segment_sealed", "checkpoint_count",
              "last_shared_revision_hash",
             "updated_since_last_share"]
@@ -8512,6 +8620,16 @@ def get_share_ready_stats(
             session for session in sessions
             if not session_matches_excluded_projects(session, excluded_projects)
         ]
+    sessions = [
+        session for session in sessions
+        if not _antigravity_compact_source(session)
+        or _verified_antigravity_ownership(_read_blob_for_revision(session["session_id"], session["blob_path"]), session)
+    ]
+    for session in sessions:
+        # Ownership proof is a local eligibility check, not a Share-ready
+        # response field or a transport field.
+        for key in ("raw_source_path", "blob_path", "parent_session_id"):
+            session.pop(key, None)
     projects: set[str] = set()
     models: set[str] = set()
     for s in sessions:
@@ -8616,6 +8734,52 @@ EXPORT_FIELDS = {
 }
 
 
+def _snapshot_share_model_metadata(
+    sessions_file: Path, manifest: dict[str, Any], *, sync_manifest: bool = False,
+) -> dict[str, tuple]:
+    """Capture Antigravity attribution before a scanner may rewrite JSONL."""
+    from ..parsing.widened import antigravity_model_metadata
+
+    entries = {
+        item["session_id"]: item for item in manifest.get("sessions", [])
+        if item.get("source") == "antigravity"
+    }
+    if not entries:
+        return {}
+    snapshot = {}
+    with sessions_file.open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            session = json.loads(line)
+            session_id = session.get("session_id")
+            if session_id in entries:
+                snapshot[session_id] = antigravity_model_metadata(session)
+                if sync_manifest:
+                    entries[session_id]["model"] = session.get("model")
+    return snapshot
+
+
+def _block_changed_share_model_metadata(
+    sessions_file: Path, manifest: dict[str, Any], before: dict[str, tuple],
+) -> bool:
+    """Never ship attribution whose model ID was rewritten by a late gate."""
+    after = _snapshot_share_model_metadata(sessions_file, manifest)
+    changed = {sid for sid in before.keys() | after.keys() if before.get(sid) != after.get(sid)}
+    if not changed:
+        return False
+    for item in manifest["sessions"]:
+        if item.get("session_id") in changed:
+            item["model"] = "antigravity-unknown"
+    manifest.update(
+        blocked=True,
+        block_reason="antigravity-model-redaction",
+        block_message="A scanner changed Antigravity model metadata. Review the trace before sharing.",
+        blocked_sessions=[{"session_id": sid} for sid in sorted(changed)],
+    )
+    return True
+
+
 def export_share_to_disk(
     conn: sqlite3.Connection,
     share_id: str,
@@ -8634,6 +8798,16 @@ def export_share_to_disk(
     Returns (export_dir, manifest). Returns (None, {}) if output_path
     validation fails.
     """
+    pending = conn.execute(
+        "SELECT submission_state FROM shares WHERE share_id = ?", (share_id,)
+    ).fetchone()
+    if pending is not None and pending["submission_state"] in {"sealed", "submitting"}:
+        export_dir = Path(output_path).resolve() if output_path else CONFIG_DIR / "shares" / share_id
+        return export_dir, {
+            "blocked": True,
+            "block_reason": "pending_recurring_submission",
+            "block_message": "Resolve the pending recurring submission before exporting this share.",
+        }
     if copy_completed_artifact:
         from .review_snapshots import copy_completed_share
         copied = copy_completed_share(conn, share_id, output_path)
@@ -8694,6 +8868,7 @@ def export_share_to_disk(
     skipped_session_ids: list[str] = []
     boundary_skips: list[dict[str, str]] = []
     preflight_blockers: list[dict[str, Any]] = []
+    ownership_blockers: list[dict[str, Any]] = []
     for selected in selected_sessions:
         session_id = selected["session_id"]
         if session_matches_excluded_projects(selected, excluded_projects):
@@ -8706,6 +8881,9 @@ def export_share_to_disk(
             detail = get_session_detail(conn, session_id)
         if detail is None:
             skipped_session_ids.append(session_id)
+            continue
+        if _antigravity_compact_source(detail) and detail.get("_antigravity_compact_ownership_verified") is not True:
+            ownership_blockers.append({"session_id": session_id, "reason": "antigravity-ownership-unverified"})
             continue
         expected_revision = selected.get("share_content_revision")
         actual_revision = compute_content_revision(detail)
@@ -8725,6 +8903,16 @@ def export_share_to_disk(
         ))
     if preflight_blockers:
         return block_revision_conflicts(preflight_blockers)
+    if ownership_blockers:
+        manifest.update(
+            blocked=True,
+            block_reason="antigravity-ownership-unverified",
+            block_message="Compact trace ownership could not be independently confirmed. Rescan and review the trace before sharing.",
+            blocked_sessions=ownership_blockers,
+        )
+        return export_dir, manifest
+    if any(detail.get("source") == "antigravity" for _, detail, _, _ in prepared):
+        manifest["antigravity_ownership_verified"] = True
 
     from ..redaction.boundaries import RedactionBoundaryError
 
@@ -8799,7 +8987,9 @@ def export_share_to_disk(
     from ..redaction import trufflehog as trufflehog_scanner
     from .share_gate import build_blocked_sessions, run_share_gate
 
+    model_metadata = _snapshot_share_model_metadata(sessions_file, manifest)
     gate_report = run_share_gate(sessions_file, manifest, conn=conn)
+    model_blocked = _block_changed_share_model_metadata(sessions_file, manifest, model_metadata)
     scan_policy.write_report(export_dir / "secret-scan.json", gate_report)
     # Legacy artifact + manifest key: the TruffleHog sub-report
     # (verified-only) keeps its historical name so existing consumers
@@ -8863,6 +9053,7 @@ def export_share_to_disk(
         )
         if blocked_sessions:
             manifest["blocked_sessions"] = blocked_sessions
+    if gate_report.blocking or model_blocked:
         with open(export_dir / "manifest.json", "w") as f:
             json.dump(manifest, f, indent=2, default=str)
         # Record the block on the share row so the UI can surface it,

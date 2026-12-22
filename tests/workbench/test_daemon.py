@@ -8172,13 +8172,21 @@ class TestShareAPI:
         assert row["hosted_receipt_id"] is None
 
     def test_download_preserves_shared_status(self, server):
-        """Downloading an already-shared archive must not downgrade it to exported."""
+        """History download preserves both the finalized bytes and shared status."""
         status, data = _post(server, "/api/shares", {
             "session_ids": ["sess-0", "sess-1"],
             "note": "Status preservation test",
         })
         assert status == 201
         share_id = data["share_id"]
+
+        # An accepted share has an existing finalized archive. Prepare it
+        # before recording the receipt so history download never rebuilds
+        # an allegedly completed artifact from live data.
+        status, content_type, original = _get_raw(server, f"/api/shares/{share_id}/download")
+        assert status == 200
+        assert content_type == "application/zip"
+        assert original
 
         conn = open_index()
         conn.execute(
@@ -8191,7 +8199,7 @@ class TestShareAPI:
         status, content_type, body = _get_raw(server, f"/api/shares/{share_id}/download")
         assert status == 200
         assert content_type == "application/zip"
-        assert body
+        assert body == original
 
         conn = open_index()
         row = conn.execute(
@@ -8200,6 +8208,45 @@ class TestShareAPI:
         ).fetchone()
         conn.close()
         assert row["status"] == "shared"
+
+    def test_download_refuses_missing_completed_archive(self, server):
+        from clawjournal.workbench.daemon import CONFIG_DIR
+
+        status, data = _post(server, "/api/shares", {
+            "session_ids": ["sess-0", "sess-1"],
+            "note": "Missing completed archive test",
+        })
+        assert status == 201
+        share_id = data["share_id"]
+        archive_dir = CONFIG_DIR / "shares" / share_id
+        assert not archive_dir.exists()
+
+        conn = open_index()
+        try:
+            conn.execute(
+                "UPDATE shares SET status = 'shared', shared_at = ? WHERE share_id = ?",
+                ("2025-01-05T00:00:00+00:00", share_id),
+            )
+            conn.commit()
+            before = dict(conn.execute(
+                "SELECT * FROM shares WHERE share_id = ?", (share_id,)
+            ).fetchone())
+        finally:
+            conn.close()
+
+        status, data = _get(server, f"/api/shares/{share_id}/download")
+        assert status == 409
+        assert "completed share has no matching finalized cache" in data["error"]
+        assert not archive_dir.exists()
+
+        conn = open_index()
+        try:
+            after = dict(conn.execute(
+                "SELECT * FROM shares WHERE share_id = ?", (share_id,)
+            ).fetchone())
+            assert after == before
+        finally:
+            conn.close()
 
     def test_download_bundle_includes_trufflehog_report(self, server):
         status, data = _post(server, "/api/shares", {

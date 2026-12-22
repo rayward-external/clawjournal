@@ -73,6 +73,26 @@ class TestEstimateCost:
     def test_unknown_model(self):
         assert estimate_cost("totally-unknown-model-xyz", 100, 100) is None
 
+    @pytest.mark.parametrize("model", ["antigravity-mixed", "antigravity-unknown"])
+    def test_qualified_antigravity_summaries_are_unpriced(self, monkeypatch, model):
+        # A future broad pricing prefix must never estimate a mixed or unknown
+        # session as if its aggregate tokens belonged to a single model.
+        monkeypatch.setattr(
+            pricing_module, "_get_pricing", lambda: ({"antigravity": (10.0, 20.0)}, ["antigravity"])
+        )
+        assert estimate_cost(model, 100, 100) is None
+
+    @pytest.mark.parametrize("model", ["antigravity-mixed", "antigravity-unknown"])
+    def test_qualified_antigravity_summaries_have_no_downgrade_savings(
+        self, monkeypatch, model
+    ):
+        pricing = {"antigravity": (10.0, 20.0), "antigravity-other": (1.0, 2.0)}
+        monkeypatch.setattr(
+            pricing_module, "_get_pricing", lambda: (pricing, ["antigravity-other", "antigravity"])
+        )
+        assert cheapest_equivalent_rate(model) is None
+        assert downgrade_savings_ratio(model) is None
+
     def test_provider_prefix_stripped(self):
         cost = estimate_cost("anthropic/claude-opus-4", 1_000_000, 0)
         expected = (1_000_000 * 15.0) / 1_000_000

@@ -557,15 +557,23 @@ def egress_profile_hash(
 ) -> str:
     current = dict(load_config()) if config is None else dict(config)
     settings = get_effective_share_settings(conn, current)
+    policy: dict[str, Any] = {
+        "custom_strings": settings["custom_strings"],
+        "extra_usernames": settings["extra_usernames"],
+        "allowlist_entries": settings["allowlist_entries"],
+        "blocked_domains": settings["blocked_domains"],
+        "excluded_projects": settings["excluded_projects"],
+    }
+    # The previous custom matcher could leave case variants in an already
+    # sealed ZIP. Bind the matching semantics to the accepted profile so the
+    # fresh egress gates stop those definitely unsent artifacts until explicit
+    # reauthorization. Receipt lookup runs before the profile gate and can
+    # still commit a previously accepted, in-flight submission unchanged.
+    if policy["custom_strings"]:
+        policy["custom_matching_version"] = 1
     policy_digest = hashlib.sha256(
         json.dumps(
-            {
-                "custom_strings": settings["custom_strings"],
-                "extra_usernames": settings["extra_usernames"],
-                "allowlist_entries": settings["allowlist_entries"],
-                "blocked_domains": settings["blocked_domains"],
-                "excluded_projects": settings["excluded_projects"],
-            },
+            policy,
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")

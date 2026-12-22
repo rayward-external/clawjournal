@@ -595,6 +595,17 @@ def _anonymize_session_metadata(session: dict, anonymizer: Anonymizer, custom_st
         result = re.sub(rf"({escaped_hash}[-_]?)+{escaped_hash}", username_hash, result)
         return result
 
+    from .parsing.widened import (
+        antigravity_model_metadata, iter_antigravity_model_fields,
+        qualify_redacted_antigravity_models,
+    )
+
+    model_metadata = antigravity_model_metadata(session)
+    for container, key, _ in iter_antigravity_model_fields(session):
+        if isinstance(container[key], str):
+            container[key] = anonymizer.text(container[key])
+    qualify_redacted_antigravity_models(session, model_metadata)
+
     # Anonymize project name — strip username-derived prefixes
     project = session.get("project")
     if isinstance(project, str) and project:
@@ -641,6 +652,7 @@ def _local_export_sessions(
             # Workspace memberships are local selection metadata.
             session = session.copy()
             session.pop("project_memberships", None)
+            session.pop("_antigravity_compact_ownership_verified", None)
         yield session
 
 
@@ -689,6 +701,8 @@ def export_to_jsonl(
 
                 # Anonymize metadata fields that could leak PII
                 _anonymize_session_metadata(session, anonymizer, custom_strings)
+                if session.get("source") == "antigravity":
+                    model = session.get("model")
 
                 f.write(json.dumps(session, ensure_ascii=False) + "\n")
                 total += 1
@@ -1739,6 +1753,8 @@ def _run_bundle_view(args) -> None:
 
 
 def _write_bundle_zip(export_dir: Path, zip_path: Path | None = None, *, local_copy: bool = False) -> Path:
+    from .workbench.daemon import _transport_manifest_bytes
+
     zip_path = zip_path or export_dir.with_name(f"{export_dir.name}.zip")
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for name in (
@@ -1752,7 +1768,11 @@ def _write_bundle_zip(export_dir: Path, zip_path: Path | None = None, *, local_c
             if local_copy and name not in ('sessions.jsonl', 'manifest.json'):
                 continue
             path = export_dir / name
-            if path.exists():
+            if not path.exists():
+                continue
+            if name == "manifest.json":
+                zf.writestr(name, _transport_manifest_bytes(path))
+            else:
                 zf.write(path, arcname=name)
     return zip_path
 
@@ -7557,6 +7577,7 @@ def _run_export(args) -> None:
     export_format = getattr(args, "format", "jsonl")
     if export_format in ("md", "md-summary"):
         from .export.markdown import render_session_markdown, render_session_summary
+        from .parsing.widened import iter_antigravity_model_fields
         from .session_titles import resolve_session_title
 
         output_dir = args.output or Path("clawjournal_markdown_export")
@@ -7577,6 +7598,22 @@ def _run_export(args) -> None:
                 locator=project.get("locator"),
             )
             for session in _local_export_sessions(sessions, excluded):
+                if session.get("source") == "antigravity":
+                    # Markdown omits native per-response model fields but
+                    # displays the session summary. Apply the existing model
+                    # privacy rules to an isolated copy of just those fields
+                    # so a redacted response also qualifies the summary.
+                    models = {
+                        "source": "antigravity", "model": session.get("model"),
+                        "messages": [
+                            {"extra": {"antigravity_model": container[key]}}
+                            for container, key, message_index in iter_antigravity_model_fields(session)
+                            if message_index is not None
+                        ],
+                    }
+                    models, _, _ = redact_session(models, custom_strings=custom_strings)
+                    _anonymize_session_metadata(models, anonymizer)
+                    session["model"] = models["model"]
                 if not session.get("display_title"):
                     # Generate title from first user message
                     for m in session.get("messages", []):

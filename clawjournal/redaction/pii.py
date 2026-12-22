@@ -28,7 +28,7 @@ from ..findings import (
     PIIFinding,
     PLACEHOLDER_BY_TYPE,
     RawFinding,
-    apply_findings_to_session,
+    apply_findings_to_session as _apply_findings_to_session,
     apply_findings_to_text,
     hash_entity,
     load_findings,
@@ -66,6 +66,37 @@ __all__ = [
 ]
 
 MAX_LLM_TEXT_CHARS = 12000
+
+
+def apply_findings_to_session(
+    session: dict[str, Any],
+    findings: list[PIIFinding],
+    min_confidence: float = 0.0,
+    *,
+    strict: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """Apply PII findings, including the Antigravity attribution fields."""
+    from ..parsing.widened import (
+        antigravity_model_metadata, iter_antigravity_model_fields,
+        qualify_redacted_antigravity_models,
+    )
+
+    model_metadata = antigravity_model_metadata(session)
+    session, total = _apply_findings_to_session(session, findings, min_confidence, strict=strict)
+    if session.get("source") == "antigravity":
+        session_id = str(session.get("session_id") or "")
+        session_findings = [
+            finding for finding in merge_findings(findings, min_confidence=min_confidence)
+            if finding.get("session_id") == session_id
+        ]
+        for container, key, _ in iter_antigravity_model_fields(session):
+            if isinstance(container[key], str):
+                container[key], count = apply_findings_to_text(
+                    container[key], session_findings, strict=strict,
+                )
+                total += count
+        qualify_redacted_antigravity_models(session, model_metadata)
+    return session, total
 
 
 def load_jsonl_sessions(path: Path) -> list[dict[str, Any]]:
@@ -406,6 +437,9 @@ def _collect_text_work_items(session: dict[str, Any]) -> list[tuple[str, int, st
 
 def _iter_session_level_text_locations(session: dict[str, Any]) -> Iterable[tuple[str, str]]:
     """Yield metadata and judge-generated text that can be exported."""
+    model = session.get("model")
+    if session.get("source") == "antigravity" and isinstance(model, str) and model:
+        yield "model", model
     for field in (
         "project",
         "git_branch",

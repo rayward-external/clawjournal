@@ -19,6 +19,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterable
 
+from ..parsing.widened import antigravity_model_id
+
 
 # ---------------------------------------------------------------------------
 # User message cleaning
@@ -307,6 +309,11 @@ def _extract_failure_annotations(session: dict) -> dict:
 # Public API
 # ---------------------------------------------------------------------------
 
+def _antigravity_response_model(message: dict) -> str | None:
+    extra = message.get("extra")
+    return antigravity_model_id(extra.get("antigravity_model")) if isinstance(extra, dict) else None
+
+
 def convert_session(session: dict) -> list[dict]:
     """Convert one clawjournal session into a list of training turns."""
     msgs = session.get("messages", [])
@@ -316,6 +323,10 @@ def convert_session(session: dict) -> list[dict]:
     session_id = session.get("session_id", "unknown")
     model = session.get("model", "unknown")
     source = session.get("source", "unknown")
+    has_native_model_field = source == "antigravity" and any(
+        isinstance(message.get("extra"), dict) and "antigravity_model" in message["extra"]
+        for message in msgs if message.get("role") == "assistant"
+    )
     session_stats = _extract_session_stats(session)
     failure_annotations = _extract_failure_annotations(session)
 
@@ -327,11 +338,27 @@ def convert_session(session: dict) -> list[dict]:
         if not output_seq:
             continue
 
+        turn_model = model
+        if source == "antigravity" and (
+            has_native_model_field or model in ("antigravity-mixed", "antigravity-unknown")
+        ):
+            responses = list(turn["work_msgs"])
+            if turn["reply_msg"] is not None:
+                responses.append(turn["reply_msg"])
+            model_ids = [_antigravity_response_model(message) for message in responses]
+            known = {model_id for model_id in model_ids if model_id is not None}
+            if len(known) > 1:
+                turn_model = "antigravity-mixed"
+            elif known and all(model_ids):
+                turn_model = next(iter(known))
+            else:
+                turn_model = "antigravity-unknown"
+
         result.append({
             "turn_id": f"{session_id}_{turn_idx:03d}",
             "session_id": session_id,
             "turn_index": turn_idx,
-            "model": model,
+            "model": turn_model,
             "source": source,
             "input": {"role": "user", "content": user_text},
             "output": output_seq,
