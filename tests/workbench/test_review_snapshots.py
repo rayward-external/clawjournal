@@ -483,10 +483,17 @@ def test_bundle_export_cli_copies_completed_bytes_without_repreview_or_ai(conn, 
                                          ai_pii_review=False, training_format=False, json=True))
     summary = json.loads(capsys.readouterr().out)
     assert summary['zip_path'] == str(output)
+    assert summary['export_path'] == str(output.with_suffix(''))
+    local_manifest = json.loads((output.with_suffix('') / 'manifest.json').read_bytes())
+    assert local_manifest.pop('export_path') == summary['export_path']
     with zipfile.ZipFile(output) as archive:
         assert set(archive.namelist()) == {'sessions.jsonl', 'manifest.json'}
         assert archive.read('sessions.jsonl') == expected
-        assert json.loads(archive.read('manifest.json'))['local_copy_only']
+        manifest_bytes = archive.read('manifest.json')
+        assert summary['export_path'].encode() not in manifest_bytes
+        manifest = json.loads(manifest_bytes)
+        assert manifest['local_copy_only']
+        assert manifest == local_manifest
 
 
 def test_even_a_complete_scan_attestation_cannot_make_a_local_copy_uploadable():

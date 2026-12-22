@@ -314,6 +314,53 @@ class TestUpsertSessions:
         ).fetchone()
         assert row["estimated_cost_usd"] == pytest.approx(12.34)
 
+    @pytest.mark.parametrize("qualified_model", ["antigravity-mixed", "antigravity-unknown"])
+    def test_upsert_clears_stale_cost_for_qualified_antigravity_model(
+        self, index_conn, monkeypatch, qualified_model
+    ):
+        monkeypatch.setattr(
+            "clawjournal.workbench.index.estimate_cost", lambda *args, **kwargs: 12.34
+        )
+        upsert_sessions(index_conn, [_make_session(source="antigravity", model="Gemini 4 Hydrogen (Low)")])
+
+        upsert_sessions(index_conn, [_make_session(source="antigravity", model=qualified_model)])
+
+        row = index_conn.execute(
+            "SELECT model, estimated_cost_usd FROM sessions WHERE session_id = 'sess-1'"
+        ).fetchone()
+        assert row["model"] == qualified_model
+        assert row["estimated_cost_usd"] is None
+        dashboard = get_dashboard_analytics(index_conn)
+        assert dashboard["by_model"] == [{"model": qualified_model, "count": 1}]
+        assert dashboard["summary"]["unpriced_sessions"] == 1
+        assert dashboard["summary"]["priced_sessions"] == 0
+        assert dashboard["summary"]["total_cost"] == 0
+
+    def test_upsert_reprices_antigravity_when_native_model_corrects_legacy_label(
+        self, index_conn, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "clawjournal.workbench.index.estimate_cost",
+            lambda model, *args, **kwargs: 1.25 if model == "Gemini 4 Hydrogen (Low)" else 2.5,
+        )
+        upsert_sessions(index_conn, [_make_session(source="antigravity", model="Gemini 4 Hydrogen (Low)")])
+        corrected = _make_session(source="antigravity", model="gemini-4-hydrogen-low")
+        upsert_sessions(index_conn, [corrected])
+
+        row = index_conn.execute(
+            "SELECT model, estimated_cost_usd FROM sessions WHERE session_id = 'sess-1'"
+        ).fetchone()
+        assert row["model"] == "gemini-4-hydrogen-low"
+        assert row["estimated_cost_usd"] == pytest.approx(2.5)
+
+        monkeypatch.setattr(
+            "clawjournal.workbench.index.estimate_cost", lambda *args, **kwargs: 99.0
+        )
+        upsert_sessions(index_conn, [corrected])
+        assert index_conn.execute(
+            "SELECT estimated_cost_usd FROM sessions WHERE session_id = 'sess-1'"
+        ).fetchone()["estimated_cost_usd"] == pytest.approx(2.5)
+
     def test_upsert_repairs_zero_cost_when_completed_tokens_recovered(
         self, index_conn, monkeypatch
     ):

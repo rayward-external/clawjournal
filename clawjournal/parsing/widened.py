@@ -27,9 +27,68 @@ Reference: ``franken_agent_detection/src/types.rs`` ``NormalizedMessage``.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Iterator
 
 INVOCATION_ARGUMENTS_CAP_BYTES = 64 * 1024
+
+_ANTIGRAVITY_MODEL_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,127}")
+_ANTIGRAVITY_UNATTRIBUTED_MODELS = {
+    "auto", "none", "null", "unknown", "antigravity-mixed", "antigravity-unknown",
+}
+
+
+def antigravity_model_id(value: Any) -> str | None:
+    """Return a concrete native model ID for response attribution, if present."""
+    if (
+        isinstance(value, str)
+        and _ANTIGRAVITY_MODEL_ID_RE.fullmatch(value)
+        and value.lower() not in _ANTIGRAVITY_UNATTRIBUTED_MODELS
+    ):
+        return value
+    return None
+
+
+def iter_antigravity_model_fields(session: dict) -> Iterator[tuple[dict, str, int | None]]:
+    """Locate the Antigravity summary and native response model fields."""
+    if session.get("source") != "antigravity":
+        return
+    if "model" in session:
+        yield session, "model", None
+    for i, message in enumerate(session.get("messages", [])):
+        if not isinstance(message, dict):
+            continue
+        extra = message.get("extra")
+        if isinstance(extra, dict) and "antigravity_model" in extra:
+            yield extra, "antigravity_model", i
+
+
+def antigravity_model_metadata(session: dict) -> tuple:
+    """Snapshot model values across a privacy pass without copying the trace."""
+    return tuple(container[key] for container, key, _ in iter_antigravity_model_fields(session))
+
+
+def qualify_redacted_antigravity_models(session: dict, previous: tuple) -> None:
+    """A changed model ID cannot support concrete attribution after redaction."""
+    fields = list(iter_antigravity_model_fields(session))
+    if not fields:
+        return
+    changed = False
+    for i, (container, key, message_index) in enumerate(fields):
+        value = container[key]
+        if (
+            len(fields) != len(previous)
+            or value != previous[i]
+            or (message_index is not None and antigravity_model_id(value) is None
+                and value != "antigravity-unknown")
+        ):
+            container[key] = "antigravity-unknown"
+            changed = True
+    if changed or any(
+        message_index is not None and container[key] == "antigravity-unknown"
+        for container, key, message_index in fields
+    ):
+        session["model"] = "antigravity-unknown"
 
 
 def truncate_invocation_arguments(arguments: Any) -> tuple[Any, bool]:

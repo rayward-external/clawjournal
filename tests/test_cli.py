@@ -1,5 +1,6 @@
 """Tests for clawjournal.cli — CLI commands and helpers."""
 
+import hashlib
 import json
 import shutil
 import sys
@@ -282,6 +283,85 @@ class TestExportToJsonl:
         meta = export_to_jsonl(projects, output, mock_anonymizer)
         assert meta["sessions"] == 0
         assert meta["skipped"] == 1
+
+
+@pytest.mark.parametrize("export_format", ["md", "md-summary"])
+def test_markdown_antigravity_model_metadata_is_sanitized(tmp_path, monkeypatch, export_format):
+    from clawjournal import cli
+    from clawjournal.parsing.widened import antigravity_model_id
+
+    private_model = "fixture-private-model"
+    secret_model = "ghp_" + "a" * 36
+    username_model = "fixture-owner-model"
+    safe_model = "gemini-4-hydrogen-low"
+    for model in (private_model, secret_model, username_model, safe_model):
+        assert antigravity_model_id(model) == model
+
+    def make_session(session_id, model, source="antigravity", response_models=None):
+        response_models = response_models if response_models is not None else [model]
+        return {
+            "session_id": session_id,
+            "source": source,
+            "project": f"{source}:fixture",
+            "project_memberships": ["antigravity:fixture"] if source == "antigravity" else [],
+            "model": model,
+            "messages": [
+                {"role": "user", "content": "Synthetic Markdown fixture."},
+                *[
+                    {"role": "assistant", "content": "Synthetic answer.",
+                     "extra": {"antigravity_model": response_model}}
+                    for response_model in response_models
+                ],
+            ],
+            "stats": {},
+        }
+
+    antigravity = [
+        make_session("custom", private_model),
+        make_session("secret", secret_model),
+        make_session("username", username_model),
+        make_session("safe", safe_model),
+        make_session("mixed", "antigravity-mixed", response_models=[private_model, safe_model]),
+    ]
+    other = [make_session("other-provider", private_model, source="claude")]
+    projects = [
+        {"dir_name": "fixture", "display_name": "antigravity:fixture", "source": "antigravity",
+         "session_count": len(antigravity), "total_size_bytes": 100},
+        {"dir_name": "other-fixture", "display_name": "claude:fixture", "source": "claude",
+         "session_count": len(other), "total_size_bytes": 100},
+    ]
+    monkeypatch.setattr(cli, "load_config", lambda: {
+        "source": "all", "projects_confirmed": True,
+        "redact_strings": ["PRIVATE"], "redact_usernames": ["OWNER"],
+    })
+    monkeypatch.setattr(cli, "_has_session_sources", lambda *_a, **_kw: True)
+    monkeypatch.setattr(cli, "discover_projects", lambda *_a, **_kw: projects)
+    monkeypatch.setattr(cli, "parse_project_sessions", lambda *_a, source, **_kw:
+                        antigravity if source == "antigravity" else other)
+    output = tmp_path / "markdown"
+    monkeypatch.setenv("CLAWJOURNAL_NO_AUTO_UPDATE", "1")
+    monkeypatch.setattr(sys, "argv", ["clawjournal", "export", "--source", "all",
+                                     "--format", export_format, "--output", str(output)])
+    cli.main()
+
+    model_lines = {
+        name: next(line for line in (output / f"{name}.md").read_text().splitlines()
+                   if "**Model:**" in line)
+        for name in ("custom", "secret", "username", "mixed", "safe", "other-provider")
+    }
+    assert model_lines == {
+        "custom": "**Source:** Antigravity · **Model:** antigravity-unknown",
+        "secret": "**Source:** Antigravity · **Model:** antigravity-unknown",
+        "username": "**Source:** Antigravity · **Model:** antigravity-unknown",
+        "mixed": "**Source:** Antigravity · **Model:** antigravity-unknown",
+        "safe": f"**Source:** Antigravity · **Model:** {safe_model}",
+        "other-provider": f"**Source:** Claude · **Model:** {private_model}",
+    }
+    for name, sensitive in (("custom", private_model), ("secret", secret_model), ("username", username_model)):
+        md = (output / f"{name}.md").read_text()
+        assert sensitive not in md
+    assert antigravity[0]["model"] == private_model
+    assert antigravity[0]["messages"][1]["extra"]["antigravity_model"] == private_model
 
 
 # --- configure ---
@@ -996,7 +1076,7 @@ def bundle_index(tmp_path, monkeypatch):
         lambda path, *, results="verified,unknown,unverified": (
             trufflehog.TruffleHogReport(
                 scanned_path=str(path),
-                scanned_sha256="sha256:0",
+                scanned_sha256=f"sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}",
             ),
             [],
         ),
@@ -1010,7 +1090,7 @@ def bundle_index(tmp_path, monkeypatch):
         lambda path: (
             betterleaks.BetterleaksReport(
                 scanned_path=str(path),
-                scanned_sha256="sha256:0",
+                scanned_sha256=f"sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}",
             ),
             [],
         ),
@@ -1193,6 +1273,7 @@ class TestBundleExport:
         manifest = json.loads((Path(output["export_path"]) / "manifest.json").read_text())
         assert manifest["bundle_id"] == bundle_id
         assert manifest["share_id"] == bundle_id
+        assert manifest["export_path"] == output["export_path"]
         assert "redaction_summary" in output
 
     def test_export_zip_writes_uploadable_archive(self, bundle_index, capsys, monkeypatch):
@@ -1232,21 +1313,310 @@ class TestBundleExport:
         output = json.loads(capsys.readouterr().out)
 
         zip_path = Path(output["zip_path"])
+        export_dir = Path(output["export_path"])
         assert zip_path.exists()
+        scan_reports = {
+            "trufflehog.json",
+            "trufflehog.post-pii.json",
+            "secret-scan.json",
+            "secret-scan.post-pii.json",
+        }
         with zipfile.ZipFile(zip_path) as archive:
-            assert set(archive.namelist()) >= {
-                "manifest.json",
-                "sessions.jsonl",
-                "trufflehog.json",
-                "trufflehog.post-pii.json",
+            assert set(archive.namelist()) == {
+                "manifest.json", "sessions.jsonl", *scan_reports,
             }
-            sessions_content = archive.read("sessions.jsonl").decode("utf-8")
-            manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+            session_bytes = archive.read("sessions.jsonl")
+            assert session_bytes == (export_dir / "sessions.jsonl").read_bytes()
+            digest = f"sha256:{hashlib.sha256(session_bytes).hexdigest()}"
+            for name in scan_reports:
+                report_bytes = archive.read(name)
+                assert report_bytes == (export_dir / name).read_bytes()
+                assert json.loads(report_bytes)["scanned_sha256"] == digest
+            manifest_bytes = archive.read("manifest.json")
+            manifest = json.loads(manifest_bytes)
 
+        local_manifest = json.loads((export_dir / "manifest.json").read_bytes())
+        assert local_manifest.pop("export_path") == str(export_dir)
+        assert str(export_dir).encode() not in manifest_bytes
+        assert manifest == local_manifest
+        sessions_content = session_bytes.decode("utf-8")
         assert "Task 0" not in sessions_content
         assert "[REDACTED_NAME]" in sessions_content
         assert manifest["redaction_summary"]["pii_review"]["finding_count"] == 1
         assert manifest["redaction_summary"]["coverage"] == {"full": 2, "rules_only": 0}
+
+    def test_antigravity_model_attribution_survives_finalized_share(self, bundle_index, monkeypatch, mock_anonymizer):
+        """Use the real local Share path with the bundle fixture's mocked scanners."""
+        from contextlib import closing
+        from copy import deepcopy
+
+        from parsing.test_antigravity import (
+            CONVERSATION, HYDROGEN, NEON, _only_session, _prompt, _response,
+            _summary, _write_summaries, _write_transcript,
+        )
+        from clawjournal.export.training_data import convert_session
+        from clawjournal.parsing import parser
+        from clawjournal.workbench import daemon, index
+        from clawjournal.workbench.findings_pipeline import run_findings_pipeline
+
+        native = bundle_index / "agy"
+        monkeypatch.setattr(parser, "ANTIGRAVITY_DIR", native)
+        monkeypatch.setattr(parser, "_ANTIGRAVITY_PROJECT_INDEX", {})
+        monkeypatch.setattr(daemon, "CONFIG_DIR", bundle_index / "clawjournal_config")
+        email = "fixture-user@example.invalid"
+        _write_transcript(native, [
+            _prompt(0, f"First synthetic prompt. Contact {email}", model="Gemini 4 Hydrogen (Low)"),
+            _response(1, content="First response", model=HYDROGEN, input_tokens=8, output_tokens=2),
+            _prompt(2, "Second synthetic prompt", model="Gemini 4 Neon (Low)"),
+            _response(3, content="Second response", model=NEON, input_tokens=5, output_tokens=2),
+        ])
+        _write_summaries(native, [_summary()])
+        session = _only_session(mock_anonymizer)
+        assert session["model"] == "antigravity-mixed"
+        revision = index.compute_content_revision(session)
+
+        # Simulate an existing normalized blob from before response model IDs
+        # were retained. Its reviewed revision must not silently select new bytes.
+        old_session = deepcopy(session)
+        old_session["model"] = "Gemini 4 Hydrogen (Low)"
+        for message in old_session["messages"]:
+            message.pop("extra", None)
+        old_revision = index.compute_content_revision(old_session)
+        assert old_revision != revision
+
+        config = {"source": "antigravity", "projects_confirmed": True, "ai_pii_review_enabled": False}
+        with closing(index.open_index()) as conn:
+            index.upsert_sessions(conn, [old_session])
+            index.update_session(conn, CONVERSATION, status="approved")
+            old_share_id = index.create_share(
+                conn, [CONVERSATION], source_filter="antigravity",
+                expected_revisions={CONVERSATION: old_revision},
+            )
+            index.upsert_sessions(conn, [session])
+            detail = index.get_session_detail(conn, CONVERSATION)
+            assert detail["model"] == "antigravity-mixed"
+            assert index.compute_content_revision(detail) == revision
+            assert detail["messages"] == session["messages"]
+            _, stale = index.export_share_to_disk(conn, old_share_id, index.get_share(conn, old_share_id))
+            assert stale["block_reason"] == "revision_conflict"
+
+            findings = run_findings_pipeline(conn, CONVERSATION, session, config=config, force=True)
+            assert findings["status"] == "rebuilt"
+            index.update_session(conn, CONVERSATION, status="approved")
+            share_id = index.create_share(
+                conn, [CONVERSATION], source_filter="antigravity",
+                expected_revisions={CONVERSATION: revision},
+            )
+            settings = index.get_effective_share_settings(conn, config)
+            export_dir, manifest, error = daemon._prepare_share_export_for_upload(
+                conn, share_id, index.get_share(conn, share_id), settings,
+                ai_pii_review_enabled=False,
+            )
+            assert error is None
+            assert not manifest.get("blocked")
+            zip_path, _ = daemon._finalized_share_zip(export_dir)
+
+        with zipfile.ZipFile(zip_path) as archive:
+            payload = archive.read("sessions.jsonl")
+            records = [json.loads(line) for line in payload.splitlines()]
+            transport = json.loads(archive.read("manifest.json"))
+            assert "export_path" not in transport
+            digest = f"sha256:{hashlib.sha256(payload).hexdigest()}"
+            for name in ("trufflehog.json", "trufflehog.post-pii.json",
+                         "secret-scan.json", "secret-scan.post-pii.json"):
+                report = json.loads(archive.read(name))
+                assert report["scanned_sha256"] == digest
+            assert email.encode() not in payload
+        assert len(records) == 1
+        row = records[0]
+        assert row["session_id"] == CONVERSATION
+        assert row["revision_hash"] == revision
+        assert row["model"] == transport["sessions"][0]["model"] == "antigravity-mixed"
+        assert [message["extra"]["antigravity_model"] for message in row["messages"]
+                if message["role"] == "assistant"] == [HYDROGEN, NEON]
+        assert [turn["model"] for turn in convert_session(row)] == [HYDROGEN, NEON]
+
+    @pytest.mark.parametrize("model,settings_patch", [
+        ("fixture-private-model", {"custom_strings": ["PRIVATE"]}),
+        ("ghp_" + "a" * 36, {}),
+        ("fixture-owner-model", {"extra_usernames": ["OWNER"]}),
+        ("fixture.private.invalid", {"blocked_domains": ["private.invalid"]}),
+    ])
+    @pytest.mark.parametrize("native_response", [True, False])
+    def test_antigravity_model_metadata_redacts_in_finalized_share(
+        self, bundle_index, monkeypatch, model, settings_patch, native_response,
+    ):
+        """Model IDs are untrusted text even when valid native slugs."""
+        from contextlib import closing
+        from clawjournal.export.training_data import convert_session
+        from clawjournal.parsing.widened import antigravity_model_id
+        from clawjournal.workbench import daemon, index
+
+        monkeypatch.setattr(daemon, "CONFIG_DIR", bundle_index / "clawjournal_config")
+        monkeypatch.setattr("clawjournal.redaction.pii.review_session_pii_hybrid",
+                            lambda *_a, **_kw: pytest.fail("AI review was not enabled"))
+        assert antigravity_model_id(model) == model
+        response = {"role": "assistant", "content": "Synthetic answer"}
+        if native_response:
+            response["extra"] = {"antigravity_model": model}
+        session = {
+            "session_id": "private-model-fixture", "source": "antigravity",
+            "project": "public-fixture", "model": model,
+            "messages": [{"role": "user", "content": "Synthetic prompt"}, response],
+            "stats": {"user_messages": 1, "assistant_messages": 1},
+        }
+        config = {"source": "antigravity", "projects_confirmed": True, "ai_pii_review_enabled": False}
+        with closing(index.open_index()) as conn:
+            index.upsert_sessions(conn, [session])
+            index.update_session(conn, session["session_id"], status="approved")
+            share_id = index.create_share(conn, [session["session_id"]], source_filter="antigravity")
+            settings = index.get_effective_share_settings(conn, config)
+            settings.update(settings_patch)
+            export_dir, manifest, error = daemon._prepare_share_export_for_upload(
+                conn, share_id, index.get_share(conn, share_id), settings,
+                ai_pii_review_enabled=False,
+            )
+            assert error is None
+            assert not manifest.get("blocked")
+            zip_path, _ = daemon._finalized_share_zip(export_dir)
+            assert index.get_session_detail(conn, session["session_id"])["model"] == model
+
+        with zipfile.ZipFile(zip_path) as archive:
+            payload = archive.read("sessions.jsonl")
+            manifest_payload = archive.read("manifest.json")
+            assert model.encode() not in payload
+            assert model.encode() not in manifest_payload
+            row = json.loads(payload)
+            transport = json.loads(manifest_payload)
+            assert row["model"] == transport["sessions"][0]["model"] == "antigravity-unknown"
+            if native_response:
+                assert row["messages"][1]["extra"]["antigravity_model"] == "antigravity-unknown"
+            assert convert_session(row)[0]["model"] == "antigravity-unknown"
+            digest = f"sha256:{hashlib.sha256(payload).hexdigest()}"
+            for name in ("trufflehog.json", "trufflehog.post-pii.json",
+                         "secret-scan.json", "secret-scan.post-pii.json"):
+                assert json.loads(archive.read(name))["scanned_sha256"] == digest
+
+    def test_antigravity_summary_model_receives_pii_review(self):
+        from clawjournal.redaction.pii import _collect_text_work_items
+
+        model = "fixture-private-label"
+        session = {"session_id": "model-only", "source": "antigravity", "model": model,
+                   "messages": []}
+        assert ("model-only", -1, "model", model) in _collect_text_work_items(session)
+
+    def test_antigravity_mixed_model_jsonl_privacy_preserves_unredacted_turn(self, tmp_path, monkeypatch, mock_anonymizer):
+        from clawjournal.cli import export_to_jsonl
+        from clawjournal.export.training_data import convert_session
+
+        private_model = "fixture-private-model"
+        public_model = "gemini-4-hydrogen-low"
+        session = {
+            "session_id": "plain-mixed-model", "source": "antigravity", "project": "public-fixture",
+            "project_memberships": ["public-fixture"], "model": "antigravity-mixed",
+            "messages": [
+                {"role": "user", "content": "First prompt"},
+                {"role": "assistant", "content": "First answer", "extra": {"antigravity_model": private_model}},
+                {"role": "user", "content": "Second prompt"},
+                {"role": "assistant", "content": "Second answer", "extra": {"antigravity_model": public_model}},
+            ],
+            "stats": {"user_messages": 2, "assistant_messages": 2},
+        }
+        monkeypatch.setattr("clawjournal.cli.parse_project_sessions", lambda *_a, **_kw: [session])
+        output_path = tmp_path / "mixed.jsonl"
+        summary = export_to_jsonl(
+            [{"dir_name": "fixture", "display_name": "fixture", "source": "antigravity"}],
+            output_path, mock_anonymizer, custom_strings=["PRIVATE"],
+        )
+        payload = output_path.read_bytes()
+        assert private_model.encode() not in payload
+        assert private_model not in json.dumps(summary)
+        row = json.loads(payload)
+        assert row["model"] == "antigravity-unknown"
+        assert [turn["model"] for turn in convert_session(row)] == ["antigravity-unknown", public_model]
+
+    def test_antigravity_model_pii_changes_only_scoped_metadata(self):
+        from clawjournal.redaction.pii import apply_findings_to_session
+
+        model = "fixture-private-label"
+        finding = {"session_id": "model-only", "message_index": -1, "field": "model",
+                   "entity_text": model, "entity_type": "custom_sensitive", "confidence": 1.0,
+                   "replacement": "[REDACTED]", "source": "synthetic-fixture"}
+        session = {"session_id": "model-only", "source": "antigravity", "model": model,
+                   "messages": []}
+        result, count = apply_findings_to_session(session, [finding], strict=True)
+        assert result["model"] == "antigravity-unknown"
+        assert count == 1
+        control = {"session_id": "model-only", "source": "claude", "model": model,
+                   "messages": []}
+        result, count = apply_findings_to_session(control, [finding], strict=True)
+        assert result["model"] == model
+        assert count == 0
+
+    @pytest.mark.parametrize("late_stage", ["pii", "initial-gate", "post-pii-gate"])
+    def test_antigravity_late_model_redaction_is_safe(self, bundle_index, monkeypatch, late_stage):
+        from contextlib import closing
+        from clawjournal.redaction import betterleaks, pii
+        from clawjournal.workbench import daemon, index
+
+        monkeypatch.setattr(daemon, "CONFIG_DIR", bundle_index / "clawjournal_config")
+        model = "fixture-private-label"
+        sid = "late-private-model"
+        session = {
+            "session_id": sid, "source": "antigravity", "project": "public-fixture",
+            "model": model,
+            "messages": [{"role": "user", "content": "Synthetic prompt"},
+                         {"role": "assistant", "content": "Synthetic answer",
+                          "extra": {"antigravity_model": model}}],
+            "stats": {"user_messages": 1, "assistant_messages": 1},
+        }
+        reviewed = False
+
+        def review_hybrid(_session, **_kwargs):
+            nonlocal reviewed
+            reviewed = True
+            findings = [{
+                "session_id": sid, "message_index": 1, "field": "extra.antigravity_model",
+                "entity_text": model, "entity_type": "custom_sensitive", "confidence": 1.0,
+                "replacement": "[REDACTED]", "source": "synthetic-fixture",
+            }] if late_stage == "pii" else []
+            return findings, "full"
+
+        def scanner(path):
+            payload = path.read_bytes()
+            hit = (late_stage == "initial-gate" or (late_stage == "post-pii-gate" and reviewed))
+            matches = [{"raw": model, "rule_id": "synthetic-model-token", "line": 1,
+                        "entropy": 4.5}] if hit and model.encode() in payload else []
+            return betterleaks.BetterleaksReport(
+                scanned_path=str(path), scanned_sha256=f"sha256:{hashlib.sha256(payload).hexdigest()}",
+            ), matches
+
+        monkeypatch.setattr(pii, "review_session_pii_hybrid", review_hybrid)
+        monkeypatch.setattr(betterleaks, "scan_file_with_raws", scanner)
+        config = {"source": "antigravity", "projects_confirmed": True, "ai_pii_review_enabled": True}
+        with closing(index.open_index()) as conn:
+            index.upsert_sessions(conn, [session])
+            index.update_session(conn, sid, status="approved")
+            share_id = index.create_share(conn, [sid], source_filter="antigravity")
+            export_dir, manifest, error = daemon._prepare_share_export_for_upload(
+                conn, share_id, index.get_share(conn, share_id),
+                index.get_effective_share_settings(conn, config), ai_pii_review_enabled=True,
+            )
+            if late_stage == "pii":
+                assert error is None
+                assert reviewed
+                zip_path, _ = daemon._finalized_share_zip(export_dir)
+                with zipfile.ZipFile(zip_path) as archive:
+                    assert model.encode() not in archive.read("sessions.jsonl")
+                    assert model.encode() not in archive.read("manifest.json")
+                    row = json.loads(archive.read("sessions.jsonl"))
+                    assert row["model"] == row["messages"][1]["extra"]["antigravity_model"] == "antigravity-unknown"
+            else:
+                assert error is not None
+                assert manifest["blocked"] is True
+                assert manifest["block_reason"] == "antigravity-model-redaction"
+                assert manifest["sessions"][0]["model"] == "antigravity-unknown"
+                assert not (export_dir / "finalized-share.zip").exists()
 
     def test_export_ai_pii_review_without_zip_warns(self, bundle_index, capsys, monkeypatch):
         """--ai-pii-review is a no-op without --zip; the CLI must say so rather
@@ -1292,6 +1662,11 @@ class TestBundleExport:
             assert Path(output["export_path"]) == output_zip.with_suffix("").resolve()
             assert Path(output["zip_path"]) == output_zip.resolve()
             assert output_zip.is_file()
+            local_manifest = json.loads((output_zip.with_suffix("") / "manifest.json").read_bytes())
+            assert local_manifest.pop("export_path") == str(output_zip.with_suffix("").resolve())
+            with zipfile.ZipFile(output_zip) as archive:
+                assert json.loads(archive.read("manifest.json")) == local_manifest
+                assert output["export_path"].encode() not in archive.read("manifest.json")
         finally:
             shutil.rmtree(output_zip.with_suffix(""), ignore_errors=True)
             output_zip.unlink(missing_ok=True)

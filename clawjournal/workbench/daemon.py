@@ -1268,9 +1268,16 @@ class Scanner:
                     continue
                 if not sessions:
                     continue
+                deferred_session_ids: set[str] = set()
                 try:
                     upsert_stats: dict[str, int] = {}
-                    new_count = upsert_sessions(conn, sessions, stats=upsert_stats)
+                    if source == "antigravity":
+                        new_count = upsert_sessions(
+                            conn, sessions, stats=upsert_stats,
+                            deferred_session_ids=deferred_session_ids,
+                        )
+                    else:
+                        new_count = upsert_sessions(conn, sessions, stats=upsert_stats)
                     results[source] = results.get(source, 0) + new_count
                     updated_count = upsert_stats.get("updated", 0)
                     unchanged_count = upsert_stats.get("unchanged", 0)
@@ -1314,7 +1321,7 @@ class Scanner:
                 # don't abort the loop.
                 for session in sessions:
                     sid = session.get("session_id")
-                    if not sid:
+                    if not sid or sid in deferred_session_ids:
                         continue
                     try:
                         run_findings_pipeline(
@@ -2800,6 +2807,8 @@ def _transport_manifest_bytes(manifest_file: Path) -> bytes:
         raise ValueError("Finalized share manifest must be a JSON object")
     transport_manifest = dict(manifest)
     transport_manifest.pop("export_path", None)
+    transport_manifest.pop("antigravity_model_privacy_version", None)
+    transport_manifest.pop("antigravity_ownership_verified", None)
     return (
         json.dumps(transport_manifest, indent=2, default=str) + "\n"
     ).encode("utf-8")
@@ -3205,6 +3214,7 @@ def finalize_share_export_for_upload(
     """
     sessions_file = export_dir / "sessions.jsonl"
     manifest_file = export_dir / "manifest.json"
+    from .index import _block_changed_share_model_metadata, _snapshot_share_model_metadata
 
     if manifest.get("blocked"):
         return {
@@ -3228,6 +3238,9 @@ def finalize_share_export_for_upload(
             backend=ai_backend,
             before_ai_call=before_ai_call,
         )
+        # A PII decision on model metadata must also update its mirrored
+        # manifest summary before the final mandatory artifact scan.
+        model_metadata = _snapshot_share_model_metadata(sessions_file, manifest, sync_manifest=True)
         if pii_summary["finding_count"]:
             logger.info(
                 "PII redaction applied: %d findings / %d replacements across %d sessions "
@@ -3312,6 +3325,7 @@ def finalize_share_export_for_upload(
         from .share_gate import build_blocked_sessions, run_share_gate
 
         post_pii_gate = run_share_gate(sessions_file, manifest, conn=conn)
+        model_blocked = _block_changed_share_model_metadata(sessions_file, manifest, model_metadata)
     except Exception as exc:
         _record_elapsed_ms(
             timings_ms,
@@ -3391,6 +3405,15 @@ def finalize_share_export_for_upload(
             "status": 422,
         }, manifest
 
+    if model_blocked:
+        manifest_file.write_text(json.dumps(manifest, indent=2, default=str), encoding="utf-8")
+        return {
+            "error": manifest["block_message"],
+            "block_reason": manifest["block_reason"],
+            "blocked_sessions": manifest["blocked_sessions"],
+            "status": 422,
+        }, manifest
+
     # Gate-time span redactions from the post-PII pass fold into the
     # manifest counters like the export-time ones do.
     if post_pii_gate.gate_redactions and isinstance(redaction_summary, dict):
@@ -3403,12 +3426,16 @@ def finalize_share_export_for_upload(
             by_type.get("gate_secret_scan", 0) + post_pii_gate.gate_redactions
         )
 
+    if model_metadata:
+        manifest["antigravity_model_privacy_version"] = 1
     with open(manifest_file, "w") as f:
         json.dump(manifest, f, indent=2, default=str)
     return None, manifest
 
 
-def _redaction_settings_fingerprint(settings: dict[str, Any]) -> str:
+def _redaction_settings_fingerprint(
+    settings: dict[str, Any], *, legacy_custom_matching: bool = False,
+) -> str:
     """Stable hash of the settings that shape an exported bundle.
 
     A finalized export is a point-in-time artifact, but it must only be reused
@@ -3432,7 +3459,7 @@ def _redaction_settings_fingerprint(settings: dict[str, Any]) -> str:
             json.dumps(item, sort_keys=True, default=str) for item in (values or [])
         )
 
-    payload = {
+    payload: dict[str, Any] = {
         "custom_strings": _norm(settings.get("custom_strings")),
         "extra_usernames": _norm(settings.get("extra_usernames")),
         "excluded_projects": _norm(settings.get("excluded_projects")),
@@ -3441,6 +3468,11 @@ def _redaction_settings_fingerprint(settings: dict[str, Any]) -> str:
         "source_filter": _norm(settings.get("source_filter")),
         "enabled_findings_engines": _norm(settings.get("enabled_findings_engines")),
     }
+    # A pre-fix finalized draft can still contain case variants even with
+    # unchanged settings. Version only the policy that changed, so shares
+    # with no configured literals keep their existing fingerprints.
+    if payload["custom_strings"] and not legacy_custom_matching:
+        payload["custom_matching_version"] = 1
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True).encode("utf-8")
     ).hexdigest()
@@ -3499,13 +3531,33 @@ def _manifest_is_finalized_for_upload(
     )
 
 
+def _manifest_has_current_antigravity_guards(
+    manifest: dict[str, Any], antigravity_session_ids: set[str],
+) -> bool:
+    """Only reuse unsubmitted Antigravity artifacts finalized with both guards."""
+    included = manifest.get("sessions") or []
+    has_antigravity = any(
+        isinstance(item, dict) and (
+            item.get("source") == "antigravity"
+            or item.get("session_id") in antigravity_session_ids
+        )
+        for item in included
+    )
+    return not has_antigravity or (
+        manifest.get("antigravity_model_privacy_version") == 1
+        and manifest.get("antigravity_ownership_verified") is True
+    )
+
+
 def _load_finalized_share_export(
     share_id: str,
     *,
     ai_pii: bool | None = None,
     ai_backend: str | None = None,
     expected_fingerprint: str | None = None,
+    expected_legacy_fingerprint: str | None = None,
     expected_lineage: dict[str, tuple[str, str | None]] | None = None,
+    antigravity_session_ids: set[str] | None = None,
 ) -> tuple[Path, dict[str, Any]] | None:
     # Finalized exports are point-in-time artifacts: a later config change
     # creates a new share/seal operation rather than mutating this cached zip.
@@ -3578,9 +3630,17 @@ def _load_finalized_share_export(
         ai_backend=ai_backend,
     ):
         return None
+    if antigravity_session_ids is not None and not _manifest_has_current_antigravity_guards(
+        manifest, antigravity_session_ids
+    ):
+        return None
     if (
         expected_fingerprint is not None
         and manifest.get("redaction_settings_fingerprint") != expected_fingerprint
+        and (
+            expected_legacy_fingerprint is None
+            or manifest.get("redaction_settings_fingerprint") != expected_legacy_fingerprint
+        )
     ):
         # Settings (allowlist / custom strings / excluded projects / blocked
         # domains / source scope) changed since this export was sealed. Force a
@@ -3609,6 +3669,23 @@ def _prepare_share_export_for_upload(
         if ai_pii_review_enabled is None
         else ai_pii_review_enabled
     )
+    current_share = get_share(conn, share_id)
+    if current_share is None:
+        return None, {}, {"error": "Share not found", "status": 404}
+    if current_share.get("submission_state") in {"sealed", "submitting"}:
+        # The recurring ledger owns this artifact. A definitely unsent seal
+        # must pass the recurring retry gates; an in-flight request must be
+        # reconciled before any new submission. Neither may be repackaged
+        # through the generic share/download path.
+        return None, {}, {
+            "error": "Resolve the pending recurring submission before packaging this share.",
+            "status": 409,
+        }
+    completed = bool(
+        current_share.get("shared_at")
+        or current_share.get("hosted_receipt_id")
+        or current_share.get("submission_state") == "accepted"
+    )
     session_ids = [s["session_id"] for s in share.get("sessions") or []]
     source_blockers = source_scope_blockers(conn, session_ids, settings.get("source_filter"))
     if source_blockers:
@@ -3628,9 +3705,14 @@ def _prepare_share_export_for_upload(
         # settings changed since seal, so we never reuse stale-redacted bytes.
         # A cache miss still finalizes with effective_ai_pii below.
         cache_lookup_started = time.perf_counter()
-        current_share = get_share(conn, share_id)
-        if current_share is None:
-            return None, {}, {"error": "Share not found", "status": 404}
+        # Completed submissions may be read from their existing cache for
+        # local history. The previous matcher fingerprint is valid only for
+        # this immutable history, never for another upload.
+        legacy_fingerprint = None
+        if completed:
+            legacy_fingerprint = _redaction_settings_fingerprint(
+                settings, legacy_custom_matching=True,
+            )
         expected_lineage = {
             str(session["session_id"]): (
                 str(session["share_content_revision"]),
@@ -3645,7 +3727,12 @@ def _prepare_share_export_for_upload(
             ai_pii=ai_pii_review_enabled,
             ai_backend=(ai_pii_backend if ai_pii_review_enabled else None),
             expected_fingerprint=settings_fingerprint,
+            expected_legacy_fingerprint=legacy_fingerprint,
             expected_lineage=expected_lineage,
+            antigravity_session_ids=None if completed else {
+                str(session["session_id"]) for session in current_share["sessions"]
+                if session.get("source") == "antigravity"
+            },
         )
         _record_elapsed_ms(
             timings_ms,
@@ -3656,6 +3743,12 @@ def _prepare_share_export_for_upload(
             export_dir, manifest = cached
             _record_elapsed_ms(timings_ms, "prepare_total", prepare_started)
             return export_dir, manifest, None
+
+    if completed:
+        return None, {}, {
+            "error": "The completed share has no matching finalized cache. Use its local receipt-bound copy.",
+            "status": 409,
+        }
 
     # Existing participants can receive a new required scanner through a
     # ClawJournal fast-forward without re-running the installer. Repair that
@@ -3741,6 +3834,12 @@ def _final_manual_share_egress_gate(
     excluded_projects: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Re-check mutable share gates immediately before manual upload egress."""
+    share = get_share(conn, share_id)
+    if share and (
+        share.get("submission_channel") == "auto_weekly"
+        or share.get("submission_state") in {"sealed", "submitting"}
+    ):
+        return {"error": "Recurring submissions must use their recovery ledger.", "status": 409}
     if packaged_session_ids:
         effective = get_effective_share_settings(conn, load_config())
         exclusions = [*effective["excluded_projects"], *(excluded_projects or [])]
@@ -3832,6 +3931,12 @@ def upload_share_to_self_hosted_ingest(
     if share is None:
         return {"error": "Share not found", "status": 404}
 
+    if (
+        share.get("submission_channel") == "auto_weekly"
+        or share.get("submission_state") in {"sealed", "submitting"}
+    ):
+        return {"error": "Recurring submissions must use their recovery ledger.", "status": 409}
+
     if share.get("shared_at") and not force:
         return {
             "error": "Share already uploaded",
@@ -3871,19 +3976,17 @@ def upload_share_to_self_hosted_ingest(
     # Re-exporting live blobs here could silently include appended content that
     # was never part of the bundle review. On a cache miss the export path
     # verifies the create-time revision snapshot before reading current blobs.
+    settings = {
+        "custom_strings": custom_strings or [],
+        "extra_usernames": extra_usernames or [],
+        "excluded_projects": excluded_projects or [],
+        "blocked_domains": blocked_domains or [],
+        "allowlist_entries": allowlist_entries or [],
+        "source_filter": source_filter,
+        "ai_pii_review_enabled": ai_pii_review_enabled,
+    }
     export_dir, manifest, error = _prepare_share_export_for_upload(
-        conn,
-        share_id,
-        share,
-        {
-            "custom_strings": custom_strings or [],
-            "extra_usernames": extra_usernames or [],
-            "excluded_projects": excluded_projects or [],
-            "blocked_domains": blocked_domains or [],
-            "allowlist_entries": allowlist_entries or [],
-            "source_filter": source_filter,
-            "ai_pii_review_enabled": ai_pii_review_enabled,
-        },
+        conn, share_id, share, settings,
         reuse_finalized=True,
         ai_pii_review_enabled=ai_pii_review_enabled,
     )
@@ -3891,6 +3994,17 @@ def upload_share_to_self_hosted_ingest(
         return error
     if export_dir is None:
         return {"error": "Export failed.", "status": 500}
+
+    if (
+        manifest.get("redaction_settings_fingerprint") != _redaction_settings_fingerprint(settings)
+        or not _manifest_has_current_antigravity_guards(manifest, {
+            str(session["session_id"]) for session in share["sessions"]
+            if session.get("source") == "antigravity"
+        })
+    ):
+        # A completed cache might be readable for local history under the
+        # old fingerprint. Even an explicit force must not send it again.
+        return {"error": "The finalized artifact uses an outdated redaction policy.", "status": 409}
 
     sessions_file = export_dir / "sessions.jsonl"
     manifest_file = export_dir / "manifest.json"
@@ -4072,6 +4186,12 @@ def submit_share_to_hosted(
     if share is None:
         return {"error": "Share not found", "status": 404}
 
+    if (
+        share.get("submission_channel") == "auto_weekly"
+        or share.get("submission_state") in {"sealed", "submitting"}
+    ):
+        return {"error": "Recurring submissions must use their recovery ledger.", "status": 409}
+
     # `force` is only meaningful when the share has already been submitted;
     # for hosted research it surfaces a clearer "cannot overwrite" message.
     # On a fresh share, `force` is ignored so defensive clients can pass it
@@ -4130,6 +4250,36 @@ def submit_share_to_hosted(
         return {
             "error": "Share contains sessions outside the confirmed source scope",
             "blockers": source_blockers,
+            "status": 409,
+        }
+    # Compact ownership is part of the confirmed sharing scope too. Check
+    # the same reviewed snapshot used by packaging before sending even its
+    # identity and revision to the hosted lineage endpoint. A newer indexed
+    # ownership proof cannot retroactively authorize an older snapshot.
+    from .index import _antigravity_compact_source
+    from .review_snapshots import ReviewSnapshotError, load_share_snapshot
+
+    ownership_blockers = []
+    for session in share["sessions"]:
+        session_id = session["session_id"]
+        if session.get("source") != "antigravity" or session_id not in session_ids:
+            continue
+        try:
+            detail = load_share_snapshot(conn, share_id, session_id)
+            if detail is None:
+                detail = get_session_detail(conn, session_id)
+        except ReviewSnapshotError:
+            detail = None
+        if detail is None or (
+            _antigravity_compact_source(detail)
+            and detail.get("_antigravity_compact_ownership_verified") is not True
+        ):
+            ownership_blockers.append({"session_id": session_id, "reason": "antigravity-ownership-unverified"})
+    if ownership_blockers:
+        return {
+            "error": "Compact trace ownership could not be independently confirmed. Rescan and review the trace before sharing.",
+            "block_reason": "antigravity-ownership-unverified",
+            "blocked_sessions": ownership_blockers,
             "status": 409,
         }
     predecessor_blockers = share_predecessor_blockers(
@@ -4230,6 +4380,14 @@ def submit_share_to_hosted(
             return error
         if export_dir is None:
             return {"error": "Failed to prepare upload zip", "status": 500}
+        if (
+            manifest.get("redaction_settings_fingerprint") != _redaction_settings_fingerprint(settings)
+            or not _manifest_has_current_antigravity_guards(manifest, {
+                str(session["session_id"]) for session in share["sessions"]
+                if session.get("source") == "antigravity"
+            })
+        ):
+            return {"error": "The finalized artifact uses an outdated redaction policy.", "status": 409}
         manifest_sessions = manifest.get("sessions")
         if not isinstance(manifest_sessions, list):
             return {

@@ -25,7 +25,10 @@ from typing import Any
 
 from .prefilter import filter_rules
 from ..findings import RawFinding, hash_entity
-from ..parsing.widened import iter_widened_text_locations
+from ..parsing.widened import (
+    antigravity_model_metadata, iter_widened_text_locations,
+    qualify_redacted_antigravity_models,
+)
 
 REDACTED = "[REDACTED]"
 
@@ -759,23 +762,49 @@ def _redact_high_confidence_only(text: str) -> str:
     return result
 
 
+_REDACTION_PLACEHOLDER_PATTERN = re.compile(
+    r"\[REDACTED(?:_[A-Z0-9_]+|_PATH_[0-9a-f]{16})?\]"
+)
+
+
+def _custom_literal_spans(
+    text: str, target: str, *, word_boundary: bool,
+) -> list[tuple[int, int, str]]:
+    """Match configured literals while leaving existing redaction markers intact."""
+    from .replacements import contains_span
+
+    # Scope the flag to the literal. With a global IGNORECASE flag, the ASCII
+    # classes in the lookarounds also match Unicode I/S/K case equivalents.
+    literal = rf"(?i:{re.escape(target)})"
+    if word_boundary:
+        literal = rf"(?<![A-Za-z0-9_]){literal}(?![A-Za-z0-9_])"
+    matches = list(re.finditer(literal, text))
+    if not matches:
+        return []
+    placeholders = [m.span() for m in _REDACTION_PLACEHOLDER_PATTERN.finditer(text)]
+    # An explicit literal adjacent to a marker is still eligible; only matches
+    # wholly inside a canonical marker are already redacted.
+    return [
+        (m.start(), m.end(), "[REDACTED_CUSTOM]")
+        for m in matches
+        if not contains_span(placeholders, m.start(), m.end())
+    ]
+
+
 def redact_custom_strings(text: str, strings: list[str]) -> tuple[str, int]:
     if not text or not strings:
         return text, 0
+
+    from .replacements import replace_spans
 
     count = 0
     for target in strings:
         if not target or len(target) < 3:
             continue
-        escaped = re.escape(target)
         # ASCII-only boundaries: `\b` treats CJK as word characters, so a
         # target adjacent to CJK text (e.g. `用myuser这`) would never match.
-        pattern = (
-            rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])"
-            if len(target) >= 4
-            else escaped
-        )
-        text, replacements = re.subn(pattern, "[REDACTED_CUSTOM]", text)
+        spans = _custom_literal_spans(text, target, word_boundary=len(target) >= 4)
+        text, replacements = replace_spans(text, spans)
         count += replacements
 
     return text, count
@@ -825,6 +854,8 @@ def _collect_all_text(session: dict) -> list[tuple[str, str, int | None, str | N
         val = session.get(field)
         if val and isinstance(val, str):
             texts.append((val, field, None, None))
+    if session.get("source") == "antigravity" and isinstance(session.get("model"), str):
+        texts.append((session["model"], "model", None, None))
 
     for msg_idx, msg in enumerate(session.get("messages", [])):
         for field in ("content", "thinking"):
@@ -926,11 +957,11 @@ def _build_redaction_set(
                 entry["context_after"] = _redact_high_confidence_only(ctx_after)
             all_log.append(entry)
 
-    # Add custom strings to the redaction set
+    # Keep literal intent independent of detected secrets. A canonical
+    # credential can have a typed placeholder and still be a configured
+    # case-insensitive literal.
     if custom_strings:
-        for s in custom_strings:
-            if s and len(s) >= 3:
-                secret_map.setdefault(s, "[REDACTED_CUSTOM]")
+        secret_map.custom_literals.update(s for s in custom_strings if s and len(s) >= 3)
 
     return secret_map, all_log
 
@@ -986,6 +1017,15 @@ def _apply_redaction_set(text: str, secret_map: dict[str, str]) -> tuple[str, in
             urls = list(credentialed_urls(text))
         spans.extend((start, end, secret_map.url_userinfo[text[start:end]])
                      for start, end, _ in urls if text[start:end] in secret_map.url_userinfo)
+    if isinstance(secret_map, ReplacementMap):
+        for target in sorted(secret_map.custom_literals):
+            # Legacy plain export uses boundaries for short alphanumeric
+            # entries and substring matching for all other custom literals.
+            # Plan spans on the original text, after typed spans so an exact
+            # collision retains the independently detected placeholder.
+            spans.extend(_custom_literal_spans(
+                text, target, word_boundary=len(target) < 20 and target.isalnum(),
+            ))
     edits = coalesce_replacements(spans)
     result, count = replace_spans(text, edits, context=context)
     # A removed credential/custom prefix can expose a known hostname that
@@ -1081,6 +1121,7 @@ def redact_session(
     """
     all_log: list[dict] = []
     total = 0
+    model_metadata = antigravity_model_metadata(session)
 
     for pass_num in range(max_passes):
         # Step 1: Collect all text from the session
@@ -1107,6 +1148,9 @@ def redact_session(
             if session.get(field) and isinstance(session[field], str):
                 session[field], n = _apply_redaction_set(session[field], secret_map)
                 pass_count += n
+        if session.get("source") == "antigravity" and isinstance(session.get("model"), str):
+            session["model"], n = _apply_redaction_set(session["model"], secret_map)
+            pass_count += n
 
         for msg in session.get("messages", []):
             for field in ("content", "thinking"):
@@ -1128,6 +1172,7 @@ def redact_session(
         if pass_count == 0 and pass_num > 0:
             break  # Verification pass found nothing new
 
+    qualify_redacted_antigravity_models(session, model_metadata)
     return session, total, all_log
 
 
@@ -1162,6 +1207,8 @@ def _iter_text_locations(
         val = session.get(field)
         if isinstance(val, str) and val:
             yield val, field, None, None, "top", field
+    if session.get("source") == "antigravity" and isinstance(session.get("model"), str):
+        yield session["model"], "model", None, None, "top", "model"
 
     for msg_idx, msg in enumerate(session.get("messages", []) or []):
         if not isinstance(msg, dict):
@@ -1326,6 +1373,7 @@ def apply_findings_to_blob(
     when only secrets are present and every decision is open/accepted.
     """
     scanner_profile = _normalize_findings_scanner_profile(scanner_profile)
+    model_metadata = antigravity_model_metadata(blob)
 
     from .boundaries import ensure_text_boundaries
 
@@ -1400,6 +1448,9 @@ def apply_findings_to_blob(
             if isinstance(val, str) and val:
                 blob[field], n = _apply_redaction_set(val, secret_map)
                 pass_count += n
+        if blob.get("source") == "antigravity" and isinstance(blob.get("model"), str):
+            blob["model"], n = _apply_redaction_set(blob["model"], secret_map)
+            pass_count += n
 
         for msg in blob.get("messages", []) or []:
             if not isinstance(msg, dict):
@@ -1426,6 +1477,7 @@ def apply_findings_to_blob(
         if pass_count == 0 and pass_num > 0:
             break
 
+    qualify_redacted_antigravity_models(blob, model_metadata)
     return blob, total
 
 

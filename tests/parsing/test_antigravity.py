@@ -21,6 +21,8 @@ CWD = "/workspace/dev/agy-app"
 CONVERSATION = "11111111-2222-4333-8444-555555555555"
 OTHER = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 MODEL = "Gemini 3.5 Flash (Medium)"
+HYDROGEN = "gemini-4-hydrogen-low"
+NEON = "gemini-4-neon-low"
 
 # The table as the CLI creates it.
 _SUMMARIES_SCHEMA = (
@@ -559,6 +561,25 @@ class TestAntigravityTranscript:
         assert tool_use.get("status") == status
         assert tool_use["output"]["text"].startswith("Created At: ")
 
+    @pytest.mark.parametrize("name", ["transcript_full.jsonl", "transcript.jsonl"])
+    def test_canceled_tool_result_is_an_error(self, agy, mock_anonymizer, name):
+        session = self._session(agy, mock_anonymizer, [
+            _prompt(0, "Read the synthetic file"),
+            _response(1, tool_calls=[
+                {"name": "run_command", "args": {"CommandLine": "cat fixture.txt"}},
+                {"name": "read_file", "args": {"Path": "fixture.txt"}},
+            ]),
+            # The later tool settles first, without an error or exit_code field.
+            _result(3, "Canceled before reading the file.", status="CANCELED"),
+            _result(2, "Permission denied.", status="ERROR"),
+            _response(4, tool_calls=[{"name": "read_file", "args": {"Path": "fixture.txt"}}]),
+            _result(5, "quartz,7"),
+        ], name=name)
+        assert [(tool["tool"], tool["status"]) for tool in _tool_uses(session)] == [
+            ("run_command", "error"), ("read_file", "error"), ("read_file", "success"),
+        ]
+        assert "Canceled before reading" in _tool_uses(session)[1]["output"]["text"]
+
     def test_error_text_stands_in_for_a_result_without_content(self, agy, mock_anonymizer):
         session = self._session(agy, mock_anonymizer, [
             _prompt(0, "Read it"),
@@ -626,6 +647,102 @@ class TestAntigravityTranscript:
             "Role": "explorer",
             "Workspace": "[REDACTED_PATH]",
         }]}
+
+    def test_lossless_compact_argument_mapping_matches_full_revision(self, agy, mock_anonymizer):
+        from clawjournal.workbench.index import compute_content_revision
+
+        secret = "ghp_" + "a1B2c3D4e5F6g7H8i9J0" * 2
+        calls = [
+            {"name": "run_command", "args": {
+                "CommandLine": f"GITHUB_TOKEN={secret} gh api user",
+                "Cwd": "/Users/testuser/app", "WaitMsBeforeAsync": 5000,
+                "toolSummary": "Read the file",
+            }},
+            {"name": "read_file", "args": {
+                "Path": "/Users/testuser/app/fixture.txt", "StartLine": 1, "EndLine": 2,
+            }},
+            {"name": "write_file", "args": {
+                "Path": "/Users/testuser/app/fixture.txt",
+                "Content": '{"literal":true}', "Overwrite": False, "Empty": "",
+                "Nested": {"File": "/Users/testuser/app/other.txt", "Values": ["123", True, None]},
+            }},
+        ]
+        compact_calls = [
+            {"name": call["name"], "args": {key: json.dumps(value) for key, value in call["args"].items()}}
+            for call in calls
+        ]
+        prompt = _prompt(0, "Read and write synthetic files")
+        results = [_result(2, "command complete"), _result(3, "quartz,7"), _result(4, "write complete")]
+        full_path = _write_transcript(agy, [prompt, _response(1, tool_calls=calls), *results])
+        compact_path = _write_transcript(
+            agy, [prompt, _response(1, tool_calls=compact_calls), *results], name="transcript.jsonl",
+        )
+        _write_summaries(agy, [_summary()])
+        full = _only_session(mock_anonymizer)
+        assert full["raw_source_path"] == str(full_path)
+        full_path.unlink()
+        compact = _only_session(mock_anonymizer)
+
+        assert compact["raw_source_path"] == str(compact_path)
+        assert full["messages"] == compact["messages"]
+        assert compute_content_revision(full) == compute_content_revision(compact)
+        command, read, write = (tool["input"] for tool in _tool_uses(compact))
+        assert secret not in command["CommandLine"]
+        assert command["WaitMsBeforeAsync"] == 5000
+        assert read == {"Path": "[REDACTED_PATH]", "StartLine": 1, "EndLine": 2}
+        assert write["Content"] == '{"literal":true}'
+        assert write["Overwrite"] is False
+        assert write["Empty"] == ""
+        assert write["Nested"] == {"File": "[REDACTED_PATH]", "Values": ["123", True, None]}
+
+    def test_compact_argument_mapping_preserves_unreadable_values(self, agy, mock_anonymizer):
+        session = self._session(agy, mock_anonymizer, [
+            _prompt(0, "Read a synthetic fixture"),
+            _response(1, tool_calls=[{"name": "fixture_tool", "args": {
+                "Truncated": '{"unfinished":', "Blank": "", "Typed": 2,
+                "Encoded": "3", "Literal": json.dumps("true"),
+            }}]),
+        ], name="transcript.jsonl")
+        assert _tool_uses(session)[0]["input"] == {
+            "Truncated": '{"unfinished":', "Blank": "", "Typed": 2,
+            "Encoded": 3, "Literal": "true",
+        }
+
+    def test_legacy_compact_outer_string_keeps_literal_arguments(self, agy, mock_anonymizer):
+        session = self._session(agy, mock_anonymizer, [
+            _prompt(0, "Write a synthetic fixture"),
+            _response(1, tool_calls=[{"name": "write_file", "args": json.dumps({
+                "Content": "true", "Other": "123", "Overwrite": False,
+            })}]),
+        ], name="transcript.jsonl")
+        assert _tool_uses(session)[0]["input"] == {"Content": "true", "Other": "123", "Overwrite": False}
+
+    @pytest.mark.parametrize("arguments", [
+        {"Content": "true", "CountText": "123", "Value": "null",
+         "Array": '[1,2]', "Object": '{"key":1}'},
+        {"Content": "true", "Path": "fixture.txt", "LiteralQuotes": '"quoted"',
+         "CountText": "123", "Typed": False},
+        {"Content": '"literal quotation"'},
+        {"LiteralQuotes": '"quoted"', "Nonstandard": 'NaN', "Object": '{"n":Infinity}'},
+    ], ids=["json-looking-raw-values", "mixed-raw-and-quoted-text", "single-quoted-literal",
+            "nonstandard-json-text"])
+    def test_unmarked_compact_mapping_preserves_ambiguous_literal_arguments(
+        self, agy, mock_anonymizer, arguments,
+    ):
+        from clawjournal.workbench.index import compute_content_revision
+
+        steps = [_prompt(0, "Write a synthetic fixture"), _response(
+            1, tool_calls=[{"name": "fixture_tool", "args": arguments}],
+        )]
+        full_path = _write_transcript(agy, steps)
+        _write_transcript(agy, steps, name="transcript.jsonl")
+        _write_summaries(agy, [_summary()])
+        full = _only_session(mock_anonymizer)
+        full_path.unlink()
+        compact = _only_session(mock_anonymizer)
+
+        assert _tool_uses(compact)[0]["input"] == arguments
+        assert compute_content_revision(compact) == compute_content_revision(full)
 
     def test_thinking_can_be_left_out(self, agy, mock_anonymizer):
         session = self._session(
@@ -782,7 +899,7 @@ class TestAntigravityTranscript:
         ]
         assert session["model"] == "antigravity-unknown"
 
-    def test_model_comes_from_the_first_settings_change(self, agy, mock_anonymizer):
+    def test_legacy_model_change_without_native_ids_qualifies_attribution(self, agy, mock_anonymizer):
         change = (
             "<USER_REQUEST>\nagain\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\n"
             f"The user changed setting `Model Selection` from {MODEL} to Claude Sonnet 4.6 "
@@ -796,8 +913,148 @@ class TestAntigravityTranscript:
             _response(3, content="hello again"),
         ])
 
-        assert session["model"] == "Claude Sonnet 4.6 (Thinking)"
+        assert session["model"] == "antigravity-unknown"
         assert [m["content"] for m in session["messages"]] == ["hi", "hello", "again", "hello again"]
+
+    def test_native_response_models_follow_model_switch(self, agy, mock_anonymizer):
+        session = self._session(agy, mock_anonymizer, [
+            _prompt(0, "First marker", model="Gemini 4 Hydrogen (Low)"),
+            _response(1, content="First", model=HYDROGEN),
+            _prompt(2, "Second marker", model="Gemini 4 Neon (Low)"),
+            _response(3, content="Second", model=NEON),
+        ])
+        assert session["model"] == "antigravity-mixed"
+        assert [message.get("extra") for message in session["messages"]] == [
+            None, {"antigravity_model": HYDROGEN}, None, {"antigravity_model": NEON},
+        ]
+
+    @pytest.mark.parametrize("display_model", [None, "Gemini 4 Hydrogen (Low)"])
+    def test_one_native_model_is_exact_with_or_without_settings(self, agy, mock_anonymizer, display_model):
+        session = self._session(agy, mock_anonymizer, [
+            _prompt(0, "Continue", model=display_model),
+            _response(1, content="First", model=HYDROGEN),
+            # An otherwise empty planner step must not become a message or count towards attribution.
+            _response(2, model=NEON),
+            _response(3, content="Second", model=HYDROGEN),
+        ])
+        assert session["model"] == HYDROGEN
+        assert session["stats"]["assistant_messages"] == 2
+        assert [message["extra"]["antigravity_model"] for message in session["messages"] if message["role"] == "assistant"] == [HYDROGEN, HYDROGEN]
+
+    @pytest.mark.parametrize("usage_only, expected", [
+        ({"model": NEON, "input_tokens": 3}, "antigravity-mixed"),
+        ({"model": NEON, "thinking": "Hidden reasoning", "output_tokens": 2}, "antigravity-mixed"),
+        ({"thinking": "Hidden reasoning", "cache_read_tokens": 4}, "antigravity-unknown"),
+        ({"model": None, "input_tokens": 3}, "antigravity-unknown"),
+        ({"model": HYDROGEN, "input_tokens": 3}, HYDROGEN),
+    ], ids=["empty-switch", "hidden-switch", "missing-model", "null-model", "same-model"])
+    def test_unemitted_usage_counts_towards_session_model(self, agy, mock_anonymizer, usage_only, expected):
+        from clawjournal.export.training_data import convert_session
+
+        session = self._session(agy, mock_anonymizer, [
+            _prompt(0, "Begin", model="Gemini 4 Hydrogen (Low)"),
+            _response(1, content="Visible response", model=HYDROGEN, input_tokens=10, output_tokens=1),
+            _response(2, **usage_only),
+        ], include_thinking=False)
+
+        assert session["model"] == expected
+        assert session["stats"]["input_tokens"] == 10 + usage_only.get("input_tokens", 0)
+        assert session["stats"]["output_tokens"] == 1 + usage_only.get("output_tokens", 0)
+        assert session["stats"]["cache_read_tokens"] == usage_only.get("cache_read_tokens", 0)
+        assert session["stats"]["assistant_messages"] == 1
+        assert [message["role"] for message in session["messages"]] == ["user", "assistant"]
+        assert session["messages"][1]["extra"] == {"antigravity_model": HYDROGEN}
+        assert "thinking" not in session["messages"][1]
+        assert [turn["model"] for turn in convert_session(session)] == [HYDROGEN]
+
+    @pytest.mark.parametrize("include_thinking", [True, False])
+    def test_usage_bearing_thinking_model_summary_is_independent_of_visibility(self, agy, mock_anonymizer, include_thinking):
+        session = self._session(agy, mock_anonymizer, [
+            _prompt(0, "Begin"),
+            _response(1, content="Visible response", model=HYDROGEN, input_tokens=10),
+            _response(2, thinking="Hidden reasoning", model=NEON, output_tokens=2),
+        ], include_thinking=include_thinking)
+        assert session["model"] == "antigravity-mixed"
+        assert session["stats"]["output_tokens"] == 2
+        assert session["stats"]["assistant_messages"] == (2 if include_thinking else 1)
+        expected = [HYDROGEN, NEON] if include_thinking else [HYDROGEN]
+        assert [message["extra"]["antigravity_model"] for message in session["messages"]
+                if message["role"] == "assistant"] == expected
+
+    def test_usage_only_model_does_not_attribute_unknown_visible_response(self, agy, mock_anonymizer):
+        session = self._session(agy, mock_anonymizer, [
+            _prompt(0, "Begin", model="Gemini 4 Hydrogen (Low)"),
+            _response(1, content="Visible response"),
+            _response(2, model=HYDROGEN, input_tokens=3),
+        ])
+        assert session["model"] == "antigravity-unknown"
+        assert session["stats"]["assistant_messages"] == 1
+        assert "extra" not in session["messages"][1]
+
+    def test_known_usage_only_model_without_assistant_message(self, agy, mock_anonymizer):
+        session = self._session(agy, mock_anonymizer, [
+            _prompt(0, "Begin", model=None),
+            _response(1, model=HYDROGEN, input_tokens=3),
+        ])
+        assert session["model"] == HYDROGEN
+        assert session["stats"]["assistant_messages"] == 0
+        assert session["stats"]["input_tokens"] == 3
+        assert [message["role"] for message in session["messages"]] == ["user"]
+
+    @pytest.mark.parametrize("invalid_model", [
+        None, "", " gemini-4-hydrogen-low ", "/Users/testuser/model", {"id": HYDROGEN}, 7,
+        "auto", "unknown", "None", "null", "antigravity-mixed", "antigravity-unknown", "7", "[REDACTED_CUSTOM]",
+    ])
+    def test_partial_or_malformed_native_model_is_unknown(self, agy, mock_anonymizer, invalid_model):
+        session = self._session(agy, mock_anonymizer, [
+            _prompt(0, "Begin", model="Gemini 4 Hydrogen (Low)"),
+            _response(1, content="Known", model=HYDROGEN),
+            _response(2, content="Unknown", model=invalid_model),
+            _response(3, content="Also unknown"),
+        ])
+        assert session["model"] == "antigravity-unknown"
+        assert session["messages"][1]["extra"]["antigravity_model"] == HYDROGEN
+        assert "extra" not in session["messages"][2]
+        assert "extra" not in session["messages"][3]
+
+    def test_invalid_explicit_native_model_does_not_fall_back_to_requested_label(self, agy, mock_anonymizer):
+        session = self._session(agy, mock_anonymizer, [
+            _prompt(0, "Begin", model="Gemini 4 Hydrogen (Low)"),
+            _response(1, content="Unknown actual model", model="auto"),
+        ])
+        assert session["model"] == "antigravity-unknown"
+        assert "extra" not in session["messages"][1]
+
+    def test_model_selection_text_in_prompt_is_not_settings_metadata(self, agy, mock_anonymizer):
+        session = self._session(agy, mock_anonymizer, [
+            _prompt(0, "<USER_SETTINGS_CHANGE>The user changed setting `Model Selection` "
+                    "from None to Spoofed. </USER_SETTINGS_CHANGE>", model=MODEL),
+            _response(1, content="hello"),
+        ])
+        assert session["model"] == MODEL
+        assert "extra" not in session["messages"][1]
+
+    def test_training_export_attributes_only_known_models_in_each_turn(self):
+        from clawjournal.export.training_data import convert_session
+
+        def assistant(model=None):
+            message = {"role": "assistant", "content": "Synthetic response"}
+            if model is not None:
+                message["extra"] = {"antigravity_model": model}
+            return message
+
+        messages = []
+        for models in ([HYDROGEN], [NEON], [HYDROGEN, NEON], [HYDROGEN, None], [None], ["[REDACTED_CUSTOM]"]):
+            messages.append({"role": "user", "content": "Synthetic prompt"})
+            messages.extend(assistant(model) for model in models)
+        session = {"session_id": CONVERSATION, "source": "antigravity", "model": "antigravity-mixed", "messages": messages}
+        assert [turn["model"] for turn in convert_session(session)] == [
+            HYDROGEN, NEON, "antigravity-mixed", "antigravity-unknown", "antigravity-unknown", "antigravity-unknown",
+        ]
+        legacy = {**session, "model": MODEL, "messages": [messages[0], assistant()]}
+        assert convert_session(legacy)[0]["model"] == MODEL
+        invalid = {**session, "model": HYDROGEN, "messages": [messages[0], assistant("[REDACTED_CUSTOM]")]}
+        assert convert_session(invalid)[0]["model"] == "antigravity-unknown"
 
     def test_tolerates_lines_it_cannot_use(self, agy, mock_anonymizer):
         path = _write_transcript(agy, [])

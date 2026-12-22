@@ -22,6 +22,7 @@ from urllib.parse import unquote, urlsplit
 from ..config import CONFIG_DIR
 from ..redaction.anonymizer import Anonymizer
 from ..redaction.secrets import redact_text
+from .widened import antigravity_model_id
 
 logger = logging.getLogger(__name__)
 
@@ -6032,7 +6033,8 @@ _ANTIGRAVITY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>(.*)</USER_REQUEST>", 
 _ANTIGRAVITY_INJECTED_BLOCK_RE = re.compile(
     r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</\1>", re.DOTALL
 )
-_ANTIGRAVITY_MODEL_RE = re.compile(r"`Model Selection` from .+? to (.+?)\.(?=\s|$)")
+_ANTIGRAVITY_MODEL_RE = re.compile(r"`Model Selection` from (.+?) to (.+?)\.(?=\s|$)")
+_ANTIGRAVITY_SETTINGS_RE = re.compile(r"<USER_SETTINGS_CHANGE>(.*?)</USER_SETTINGS_CHANGE>", re.DOTALL)
 # The tag must start a line: the sentence introducing the block names it too.
 _ANTIGRAVITY_SYSTEM_MESSAGE_RE = re.compile(
     r"^<SYSTEM_MESSAGE>(.*)</SYSTEM_MESSAGE>", re.DOTALL | re.MULTILINE
@@ -6185,14 +6187,202 @@ def _antigravity_folders(
     return list(dict.fromkeys(folders)) or [UNKNOWN_ANTIGRAVITY_CWD]
 
 
-def _antigravity_transcript(conversation_dir: Path) -> tuple[Path, int] | None:
-    """Return the step log to read for a conversation, and its size."""
+def _antigravity_log_records(path: Path) -> tuple[list[dict[str, Any]], bool, int]:
+    """Inspect one stable candidate, retaining readable steps on a damaged log."""
+    from ..raw_sources import RawSourceChanged
+
+    before = path.stat()
+    complete = True
+    try:
+        rows = list(_iter_jsonl(path, strict=True))
+    except ValueError:
+        # Preserve the tolerant parser's existing behavior when a log has
+        # usable steps around malformed lines. Those steps also let us check
+        # whether the compact alternative is stale or changes ownership.
+        rows = list(_iter_jsonl(path))
+        complete = False
+    after = path.stat()
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
+    ):
+        raise RawSourceChanged("Antigravity transcript changed during discovery")
+    records = [row for row in rows if isinstance(row, dict)]
+    return records, complete and len(records) == len(rows), after.st_size
+
+
+def _antigravity_has_message(records: list[dict[str, Any]]) -> bool:
+    """Whether the candidate has a step that can contribute a message."""
+    for record in records:
+        kind = record.get("type")
+        content = record.get("content")
+        text = content if isinstance(content, str) else ""
+        if kind == "USER_INPUT" and _antigravity_prompt(text):
+            return True
+        if kind == "PLANNER_RESPONSE":
+            if _kiro_str(text) or _kiro_str(record.get("thinking")):
+                return True
+            calls = _json_loads_maybe(record.get("tool_calls"))
+            if isinstance(calls, list) and any(
+                isinstance(call, dict) and _kiro_str(call.get("name")) for call in calls
+            ):
+                return True
+        if kind == "SYSTEM_MESSAGE" and record.get("source") != "SYSTEM_SDK":
+            message, sender, body = _antigravity_system_message(text)
+            if message and not (sender == "system" and body.startswith("[Notice]")):
+                return True
+    return False
+
+
+def _antigravity_steps(
+    records: list[dict[str, Any]],
+) -> dict[tuple[int, str, str, str | None], dict[str, Any]] | None:
+    """Identify recoverable steps without comparing lossy compact payloads."""
+    steps: dict[tuple[int, str, str, str | None], dict[str, Any]] = {}
+    for record in records:
+        step = record.get("step_index")
+        kind = record.get("type")
+        source = record.get("source")
+        created = record.get("created_at")
+        if (
+            isinstance(step, bool) or not isinstance(step, int)
+            or not isinstance(kind, str) or not isinstance(source, str)
+            or (created is not None and not isinstance(created, str))
+        ):
+            return None
+        key = (step, kind, source, created)
+        if key in steps:
+            return None
+        steps[key] = record
+    return steps
+
+
+def _antigravity_root_prompt(records: Iterable[dict[str, Any]]) -> bool:
+    # A later user input can survive a damaged log that lost the opening
+    # assignment. Only an explicit opening prompt establishes root ownership.
+    return any(
+        record.get("step_index") == 0
+        and record.get("type") == "USER_INPUT"
+        and record.get("source") == "USER_EXPLICIT"
+        and _antigravity_prompt(_kiro_str(record.get("content")) or "")
+        for record in records
+    )
+
+
+def _antigravity_transcript(conversation_dir: Path) -> tuple[Path, int, bool] | None:
+    """Prefer a usable full log; recover from a stable, ownership-safe compact log."""
+    logs = conversation_dir / ".system_generated" / "logs"
+    full, compact = (logs / name for name in _ANTIGRAVITY_TRANSCRIPT_NAMES)
+    full_size = _kiro_file_size(full)
+    compact_size = _kiro_file_size(compact)
+    if not full_size:
+        return (compact, compact_size, False) if compact_size else None
+    if not compact_size:
+        return full, full_size, False
+
+    from ..raw_sources import RawSourceChanged
+
+    full_error: OSError | None = None
+    try:
+        full_records, full_complete, full_size = _antigravity_log_records(full)
+    except RawSourceChanged:
+        # A writer is still changing the log; do not substitute a potentially
+        # older compact snapshot while ownership and steps are unsettled.
+        raise
+    except OSError as error:
+        full_error = error
+        full_records, full_complete = [], False
+    full_usable = _antigravity_has_message(full_records)
+    if full_complete and full_usable:
+        return full, full_size, False
+
+    try:
+        compact_records, compact_complete, compact_size = _antigravity_log_records(compact)
+    except RawSourceChanged:
+        raise
+    except OSError:
+        if full_error is not None:
+            raise full_error
+        return full, full_size, False
+    if not compact_complete or not _antigravity_has_message(compact_records):
+        if full_error is not None:
+            raise full_error
+        return full, full_size, False
+
+    # A promptless child may inherit an excluded parent's memberships from
+    # its opening assignment. Never switch variants when the readable full
+    # steps provide contradictory ownership evidence.
+    full_assignment = _antigravity_assignment(full_records)
+    compact_assignment = _antigravity_assignment(compact_records)
+    full_has_prompt = any(row.get("type") == "USER_INPUT" for row in full_records)
+    if (
+        (full_assignment or full_has_prompt)
+        and (full_assignment[0] if full_assignment else None)
+        != (compact_assignment[0] if compact_assignment else None)
+    ):
+        raise ValueError("Antigravity transcript variants disagree on ownership")
+    if full_usable:
+        full_steps = _antigravity_steps(full_records)
+        compact_steps = _antigravity_steps(compact_records)
+        # A partial full log still holds the richer payload of its readable
+        # steps. Only replace it when the compact log recovers additional
+        # steps and covers every identifiable full step.
+        if full_steps is None or compact_steps is None or not full_steps.keys() < compact_steps.keys():
+            return full, full_size, False
+        # Reused step identifiers alone cannot distinguish a rewritten prompt
+        # or model response. Keep the recoverable full log if the alternative
+        # contradicts its stable prompt or concrete model evidence.
+        for key, record in full_steps.items():
+            alternate = compact_steps[key]
+            if record.get("type") == "USER_INPUT" and (
+                _antigravity_prompt(_kiro_str(record.get("content")) or "")
+                != _antigravity_prompt(_kiro_str(alternate.get("content")) or "")
+            ):
+                return full, full_size, False
+            model = antigravity_model_id(record.get("model"))
+            if model is not None and model != antigravity_model_id(alternate.get("model")):
+                return full, full_size, False
+
+    reason = (
+        "full-unreadable" if full_error is not None
+        else "full-without-messages" if not full_usable
+        else "malformed-full"
+    )
+    logger.warning("Recovering Antigravity CLI conversation from compact log: %s", reason)
+    return compact, compact_size, bool(full_assignment or _antigravity_root_prompt(full_records))
+
+
+def _antigravity_log_stamps(conversation_dir: Path) -> tuple:
+    """Record both variants, including an absent or inaccessible full log."""
+    stamps = []
     for name in _ANTIGRAVITY_TRANSCRIPT_NAMES:
         path = conversation_dir / ".system_generated" / "logs" / name
-        size = _kiro_file_size(path)
-        if size:
-            return path, size
-    return None
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            stamps.append(None)
+        except OSError:
+            stamps.append(("unreadable",))
+        else:
+            stamps.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+    return tuple(stamps)
+
+
+def _antigravity_ownership_metadata(
+    conversation_id: str, summaries: dict[str, dict[str, Any]], workspaces: dict[str, list[str]],
+) -> tuple:
+    summary = summaries.get(conversation_id, {})
+    return (summary.get("parent"), tuple(summary.get("folders", [])), tuple(workspaces.get(conversation_id, [])))
+
+
+def _antigravity_ownership_snapshot_matches(
+    ref: dict[str, Any], summaries: dict[str, dict[str, Any]], workspaces: dict[str, list[str]],
+) -> bool:
+    for sid, (metadata, stamps) in ref.get("ownership_snapshot", {}).items():
+        if metadata != _antigravity_ownership_metadata(sid, summaries, workspaces):
+            return False
+        if stamps is not None and stamps != _antigravity_log_stamps(ANTIGRAVITY_DIR / "brain" / sid):
+            return False
+    return True
 
 
 def _get_antigravity_project_index(refresh: bool = False) -> dict[str, list[dict[str, Any]]]:
@@ -6212,20 +6402,44 @@ def _build_antigravity_project_index() -> dict[str, list[dict[str, Any]]]:
     except OSError:
         return index
     transcripts: dict[str, tuple[Path, int]] = {}
+    ownership_confirmed: dict[str, bool] = {}
+    complete_compact_roots: set[str] = set()
+    log_stamps: dict[str, tuple] = {}
     try:
         summaries = _load_antigravity_summaries()
         workspaces = _load_antigravity_prompt_workspaces()
         for conversation_dir in conversation_dirs:
+            before = _antigravity_log_stamps(conversation_dir)
             transcript = _antigravity_transcript(conversation_dir)
             if transcript is None:
                 continue
             conversation_id = conversation_dir.name
-            transcripts[conversation_id] = transcript
+            path, size, corroborated_full = transcript
+            transcripts[conversation_id] = (path, size)
             summary = summaries.setdefault(conversation_id, {})
-            if not summary.get("parent"):
-                assignment = _antigravity_assignment(_iter_jsonl(transcript[0]))
-                if assignment:
-                    summary["inferred_parent"] = assignment[0]
+            records, complete, _ = _antigravity_log_records(path)
+            assignment = _antigravity_assignment(records)
+            declared_parent = summary.get("parent")
+            if not declared_parent and assignment:
+                summary["inferred_parent"] = assignment[0]
+            has_conflict = bool(declared_parent and assignment and declared_parent != assignment[0])
+            if path.name == "transcript.jsonl":
+                # Compact evidence alone cannot distinguish a root from a stale
+                # child missing its assignment. Require readable independent
+                # ownership evidence from the full log or summary lineage.
+                ownership_confirmed[conversation_id] = bool(
+                    complete and not has_conflict and (corroborated_full or declared_parent)
+                )
+                if complete and not declared_parent and not assignment and _antigravity_root_prompt(records):
+                    complete_compact_roots.add(conversation_id)
+            else:
+                ownership_confirmed[conversation_id] = bool(
+                    not has_conflict and (declared_parent or assignment or _antigravity_root_prompt(records))
+                )
+            after = _antigravity_log_stamps(conversation_dir)
+            if before != after:
+                raise ValueError("Antigravity ownership evidence changed during discovery")
+            log_stamps[conversation_id] = after
     except (OSError, sqlite3.Error, ValueError):
         # Partial ownership data could move an excluded trace into an allowed
         # project. Defer this source and leave its previously indexed rows intact.
@@ -6236,6 +6450,25 @@ def _build_antigravity_project_index() -> dict[str, list[dict[str, Any]]]:
         summary = summaries[conversation_id]
         folders = _antigravity_folders(conversation_id, summaries, workspaces)
         memberships = list(dict.fromkeys(map(_build_antigravity_project_name, folders)))
+        ancestry = []
+        ancestor = conversation_id
+        while ancestor and ancestor not in ancestry:
+            ancestry.append(ancestor)
+            ancestor_summary = summaries.get(ancestor, {})
+            ancestor = ancestor_summary.get("parent") or ancestor_summary.get("inferred_parent")
+        compact_dependent = any(
+            sid in transcripts and transcripts[sid][0].name == "transcript.jsonl" for sid in ancestry
+        )
+        unconfirmed = compact_dependent and (
+            bool(ancestor)
+            or not all(ownership_confirmed.get(sid, False) for sid in ancestry)
+            or not (summaries.get(ancestry[-1], {}).get("folders") or workspaces.get(ancestry[-1]))
+        )
+        indexed_root_confirmation = (
+            unconfirmed and len(ancestry) == 1 and not ancestor
+            and conversation_id in complete_compact_roots
+            and UNKNOWN_ANTIGRAVITY_CWD not in folders
+        )
         index.setdefault(folders[0], []).append({
             "id": conversation_id,
             "path": path,
@@ -6244,6 +6477,11 @@ def _build_antigravity_project_index() -> dict[str, list[dict[str, Any]]]:
             "parent": summary.get("parent"),
             "inferred_parent": summary.get("inferred_parent"),
             "project_memberships": memberships,
+            "ownership_unconfirmed": "root" if indexed_root_confirmation else "ancestry" if unconfirmed else None,
+            "ownership_snapshot": {
+                sid: (_antigravity_ownership_metadata(sid, summaries, workspaces), log_stamps.get(sid))
+                for sid in ancestry
+            } if compact_dependent else {},
         })
     return index
 
@@ -6272,7 +6510,18 @@ def _parse_antigravity_project_sessions(
     include_thinking: bool,
 ) -> list[dict]:
     sessions = []
-    for ref in _get_antigravity_project_index().get(project_dir_name, []):
+    refs = _get_antigravity_project_index().get(project_dir_name, [])
+    verify_ownership = any(ref.get("ownership_snapshot") for ref in refs)
+    try:
+        if verify_ownership:
+            summaries = _load_antigravity_summaries()
+            workspaces = _load_antigravity_prompt_workspaces()
+    except (OSError, sqlite3.Error, ValueError):
+        return []
+    verified_refs = {}
+    for ref in refs:
+        if ref.get("ownership_snapshot") and not _antigravity_ownership_snapshot_matches(ref, summaries, workspaces):
+            continue
         parsed = _parse_antigravity_transcript(ref, anonymizer, include_thinking)
         if not parsed or not parsed["messages"]:
             continue
@@ -6281,7 +6530,24 @@ def _parse_antigravity_project_sessions(
         parsed["source"] = ANTIGRAVITY_SOURCE
         parsed["raw_source_path"] = str(ref["path"])
         parsed["client_origin"] = "cli"
+        if ref.get("ownership_unconfirmed"):
+            parsed["_antigravity_ownership_unconfirmed"] = ref["ownership_unconfirmed"]
+        elif ref.get("ownership_snapshot"):
+            parsed["_antigravity_compact_ownership_verified"] = True
+        if ref.get("ownership_snapshot"):
+            verified_refs[parsed["session_id"]] = ref
         sessions.append(parsed)
+    if verified_refs:
+        try:
+            summaries = _load_antigravity_summaries()
+            workspaces = _load_antigravity_prompt_workspaces()
+        except (OSError, sqlite3.Error, ValueError):
+            return [row for row in sessions if row["session_id"] not in verified_refs]
+        sessions = [
+            row for row in sessions
+            if row["session_id"] not in verified_refs
+            or _antigravity_ownership_snapshot_matches(verified_refs[row["session_id"]], summaries, workspaces)
+        ]
     return sessions
 
 
@@ -6293,12 +6559,47 @@ def _antigravity_prompt(content: str) -> str:
     return _ANTIGRAVITY_INJECTED_BLOCK_RE.sub("", content).strip()
 
 
-def _antigravity_tool_input(args: Any, anonymizer: Anonymizer) -> dict:
+def _decode_antigravity_compact_args(args: dict) -> dict:
+    """Infer the observed per-value encoding only from a consistent mapping."""
+    def reject_constant(value: str) -> None:
+        # Python accepts nonstandard NaN/Infinity tokens by default, although
+        # the JSON producer cannot use them as encoded numeric values.
+        raise ValueError(f"Invalid JSON constant: {value}")
+
+    decoded = {}
+    for key, value in args.items():
+        if not isinstance(value, str) or not value.strip():
+            continue
+        try:
+            decoded[key] = json.loads(value, parse_constant=reject_constant)
+        except json.JSONDecodeError as error:
+            # Incomplete JSON can be a truncated encoded value. Ordinary
+            # unencoded text instead contradicts the per-value encoding.
+            if error.pos < len(value.rstrip()) and not error.msg.startswith("Unterminated string"):
+                return args
+        except (ValueError, RecursionError):
+            return args
+    # No producer marker distinguishes legacy raw mappings. Multiple
+    # parseable values including a JSON-encoded string corroborate the
+    # observed format; a lone quoted value or JSON-looking scalars alone
+    # cannot justify coercion. Even consistent maps are an inference.
+    if len(decoded) >= 2 and any(isinstance(value, str) for value in decoded.values()):
+        return {**args, **decoded}
+    return args
+
+
+def _antigravity_tool_input(args: Any, anonymizer: Anonymizer, *, compact: bool = False) -> dict:
     """Anonymize a tool call's arguments, keeping every field.
 
     Antigravity names arguments in PascalCase (CommandLine, TargetFile, Cwd),
     which the field names _parse_tool_input knows do not cover.
     """
+    # Current compact logs stringify each value in the arguments mapping;
+    # older compact logs may contain raw mappings or stringify the whole
+    # mapping. Full logs already contain typed values. Decode at most one
+    # layer of a corroborated representation, before local anonymization.
+    if compact and isinstance(args, dict):
+        args = _decode_antigravity_compact_args(args)
     args = _json_loads_maybe(args)
     if args is None:
         return {}
@@ -6319,7 +6620,7 @@ def _antigravity_result_status(record: dict[str, Any], content: str) -> str | No
     if status == "RUNNING":
         # Sent to the background. Its end arrives later as a system message.
         return None
-    if status == "ERROR" or record.get("error"):
+    if status in ("ERROR", "CANCELED") or record.get("error"):
         return "error"
     # A command that exits nonzero is still DONE; only its exit code says so.
     exit_code = record.get("exit_code")
@@ -6360,6 +6661,11 @@ def _parse_antigravity_transcript(
         "segment_title": _kiro_title(ref.get("title"), anonymizer),
     }
     stats = _make_stats()
+    compact = ref["path"].name == "transcript.jsonl"
+    legacy_models: set[str] = set()
+    native_models: set[str] = set()
+    has_unattributed_response = False
+    has_native_model_field = False
     # Results carry no call ID. The nth call of the response at step N is
     # answered by the step at N + n, so calls are kept by that step.
     calls_by_result_step: dict[int, dict[str, Any]] = {}
@@ -6380,12 +6686,14 @@ def _parse_antigravity_transcript(
         content = content if isinstance(content, str) else ""
 
         if kind == "USER_INPUT":
-            if metadata["model"] is None:
-                # The model is only named in the settings change that the CLI
-                # appends to a conversation's first prompt.
-                model = _ANTIGRAVITY_MODEL_RE.search(content)
-                if model:
-                    metadata["model"] = model.group(1).strip()
+            # Older logs name the selected model only in appended settings
+            # metadata. A prompt quoting that text is not a settings change.
+            request = _ANTIGRAVITY_USER_REQUEST_RE.search(content)
+            settings = content[request.end():] if request else content
+            for block in _ANTIGRAVITY_SETTINGS_RE.findall(settings):
+                for previous, selected in _ANTIGRAVITY_MODEL_RE.findall(block):
+                    labels = (previous.strip(), selected.strip())
+                    legacy_models.update(label for label in labels if label and label.lower() != "none")
             prompt = _antigravity_prompt(content)
             if prompt:
                 messages.append(
@@ -6410,17 +6718,33 @@ def _parse_antigravity_transcript(
                     continue
                 tool_use = {
                     "tool": name,
-                    "input": _antigravity_tool_input(call.get("args"), anonymizer),
+                    "input": _antigravity_tool_input(call.get("args"), anonymizer, compact=compact),
                 }
                 tool_uses.append(tool_use)
                 calls_by_result_step[step + offset] = tool_use
             if tool_uses:
                 message["tool_uses"] = tool_uses
             # input_tokens excludes what cache_read_tokens counts.
-            stats["input_tokens"] += _safe_int(record.get("input_tokens"))
-            stats["output_tokens"] += _safe_int(record.get("output_tokens"))
-            stats["cache_read_tokens"] += _safe_int(record.get("cache_read_tokens"))
-            if len(message) > 2:
+            input_tokens = _safe_int(record.get("input_tokens"))
+            output_tokens = _safe_int(record.get("output_tokens"))
+            cache_read_tokens = _safe_int(record.get("cache_read_tokens"))
+            stats["input_tokens"] += input_tokens
+            stats["output_tokens"] += output_tokens
+            stats["cache_read_tokens"] += cache_read_tokens
+
+            retained = len(message) > 2
+            model = antigravity_model_id(record.get("model"))
+            # A response whose tokens contribute to session usage also matters
+            # for the session model, even if no message content was retained.
+            if retained or any((input_tokens, output_tokens, cache_read_tokens)):
+                has_native_model_field = has_native_model_field or "model" in record
+                if model is not None:
+                    native_models.add(model)
+                else:
+                    has_unattributed_response = True
+            if retained:
+                if model is not None:
+                    message["extra"] = {"antigravity_model": model}
                 messages.append(message)
                 stats["assistant_messages"] += 1
                 stats["tool_uses"] += len(tool_uses)
@@ -6460,7 +6784,16 @@ def _parse_antigravity_transcript(
         # CHECKPOINT (a compaction summary of steps already in the log),
         # CONVERSATION_HISTORY and ERROR_MESSAGE add nothing to the conversation.
 
-    if metadata["model"] is None:
+    # Direct response IDs take precedence. Missing direct metadata must not
+    # inherit the first or a later selected model. Older logs without the
+    # field retain a session display label only if the settings agree.
+    if len(native_models) > 1:
+        metadata["model"] = "antigravity-mixed"
+    elif native_models and not has_unattributed_response:
+        metadata["model"] = next(iter(native_models))
+    elif not has_native_model_field and len(legacy_models) == 1:
+        metadata["model"] = next(iter(legacy_models))
+    else:
         metadata["model"] = "antigravity-unknown"
 
     result = _make_session_result(metadata, messages, stats)

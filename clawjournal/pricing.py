@@ -18,6 +18,10 @@ CACHE_FILE = CONFIG_DIR / "pricing_cache.json"
 CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600  # 7 days
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 
+# These session summaries describe incomplete or multiple model identities.
+# Aggregate session tokens cannot be priced as a single model.
+ANTIGRAVITY_UNPRICED_MODELS = frozenset({"antigravity-mixed", "antigravity-unknown"})
+
 # Trimmed built-in fallback for offline/first-run use.
 # Values are (input $/1M tokens, output $/1M tokens).
 # Synced from OpenRouter April 2026. Overridden by cache after first refresh.
@@ -211,7 +215,7 @@ def estimate_cost(
     Cache reads are priced at 10% of the input rate, cache creation at
     125% of the input rate (matching Anthropic's prompt caching pricing).
     """
-    if not model:
+    if not model or model in ANTIGRAVITY_UNPRICED_MODELS:
         return None
     input_tokens = input_tokens or 0
     output_tokens = output_tokens or 0
@@ -257,7 +261,7 @@ def cheapest_equivalent_rate(model: str | None) -> tuple[float, float] | None:
     Used to estimate model-downgrade savings with a grounded substitution (e.g.
     opus -> haiku) instead of a flat guess.
     """
-    if not model:
+    if not model or model in ANTIGRAVITY_UNPRICED_MODELS:
         return None
     normalized = _normalize_model_name(model)
     pricing_table, sorted_prefixes = _get_pricing()
@@ -286,7 +290,7 @@ def downgrade_savings_ratio(model: str | None) -> float | None:
     Grounds the model-downgrade savings estimate in the live pricing table
     instead of a flat guess.
     """
-    if not model:
+    if not model or model in ANTIGRAVITY_UNPRICED_MODELS:
         return None
     normalized = _normalize_model_name(model)
     pricing_table, sorted_prefixes = _get_pricing()

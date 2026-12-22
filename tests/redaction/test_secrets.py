@@ -381,6 +381,44 @@ class TestRedactCustomStrings:
         assert result == "run mymyuser and myuser2024 now"
         assert count == 0
 
+    def test_case_variants_with_escaped_literal_and_unchanged_boundaries(self):
+        target = "CJ-T12.Personal+Alpha"
+        text = (
+            "用cj-t12.personal+alpha这 CJ-T12.PERSONAL+ALPHA "
+            "KCj-T12.Personal+Alphaſ xCJ-T12.Personal+Alpha "
+            "CJ-T12.Personal+Alpha_123 CJ-T12XPERSONALALPHA"
+        )
+        result, count = redact_custom_strings(text, [target, target.lower()])
+        assert result == (
+            "用[REDACTED_CUSTOM]这 [REDACTED_CUSTOM] "
+            "K[REDACTED_CUSTOM]ſ xCJ-T12.Personal+Alpha "
+            "CJ-T12.Personal+Alpha_123 CJ-T12XPERSONALALPHA"
+        )
+        assert count == 3
+
+    def test_three_character_custom_literal_keeps_substring_behavior(self):
+        result, count = redact_custom_strings("fooABC bar abc", ["abc"])
+        assert result == "foo[REDACTED_CUSTOM] bar [REDACTED_CUSTOM]"
+        assert count == 2
+
+    def test_already_redacted_placeholder_remains_after_case_variant_matching(self):
+        result, count = redact_custom_strings(
+            "marker MARKER [REDACTED_CUSTOM]", ["marker", "MARKER"]
+        )
+        assert result == "[REDACTED_CUSTOM] [REDACTED_CUSTOM] [REDACTED_CUSTOM]"
+        assert count == 2
+
+    def test_custom_literal_cannot_redact_inside_existing_or_new_placeholders(self):
+        result, count = redact_custom_strings(
+            "marker RED[REDACTED_EMAIL]red cus [REDACTED_PATH_ab0123cd4567ef89]",
+            ["marker", "red", "cus", "ab0123cd4567ef89"],
+        )
+        assert result == (
+            "[REDACTED_CUSTOM] [REDACTED_CUSTOM][REDACTED_EMAIL][REDACTED_CUSTOM] "
+            "[REDACTED_CUSTOM] [REDACTED_PATH_ab0123cd4567ef89]"
+        )
+        assert count == 4
+
 
 # --- _apply_redaction_set ---
 
@@ -474,6 +512,97 @@ class TestRedactSession:
         result, count, _log = redact_session(session, custom_strings=["Acme Corp"])
         assert "Acme Corp" not in result["messages"][0]["content"]
         assert count >= 1
+
+    def test_custom_literal_case_variants_keep_plain_export_substring_behavior(self):
+        marker = "CJ-T12-PERSONAL-ALPHA"
+        session = {
+            "display_title": "cj-t12-personal-alpha",
+            "messages": [
+                {
+                    "content": "prefixcj-t12-personal-alphasuffix",
+                    "thinking": "Cj-T12-Personal-Alpha",
+                    "tool_uses": [
+                        {"input": {"note": ["cj-t12-personal-alpha"]},
+                         "output": {"note": "CJ-T12-PERSONAL-ALPHA"}}
+                    ],
+                },
+            ],
+        }
+        result, count, _log = redact_session(session, custom_strings=[marker])
+        assert result["display_title"] == "[REDACTED_CUSTOM]"
+        msg = result["messages"][0]
+        assert msg["content"] == "prefix[REDACTED_CUSTOM]suffix"
+        assert msg["thinking"] == "[REDACTED_CUSTOM]"
+        assert msg["tool_uses"][0]["input"]["note"] == ["[REDACTED_CUSTOM]"]
+        assert msg["tool_uses"][0]["output"]["note"] == "[REDACTED_CUSTOM]"
+        assert count == 5
+
+    def test_custom_literal_preserves_plain_short_word_boundaries_with_unicode_case(self):
+        session = {
+            "messages": [
+                {"content": "KALICEſ 在ALICE这 alice2024 xALICE ALİCE"},
+            ],
+        }
+        result, count, _log = redact_session(session, custom_strings=["alice"])
+        assert result["messages"][0]["content"] == (
+            "K[REDACTED_CUSTOM]ſ 在[REDACTED_CUSTOM]这 alice2024 xALICE "
+            "[REDACTED_CUSTOM]"
+        )
+        assert count == 3
+
+    def test_custom_literal_unicode_case_does_not_depend_on_lowercase_prefilter(self):
+        session = {"messages": [{"content": "ALİCE"}]}
+        result, count, _log = redact_session(session, custom_strings=["alice"])
+        assert result["messages"][0]["content"] == "[REDACTED_CUSTOM]"
+        assert count == 1
+
+    def test_plain_custom_literal_cannot_redact_inside_canonical_placeholder(self):
+        session = {"messages": [{"content": "redacted_custom [REDACTED_CUSTOM]"}]}
+        result, count, _log = redact_session(
+            session, custom_strings=["redacted_custom"]
+        )
+        assert result["messages"][0]["content"] == "[REDACTED_CUSTOM] [REDACTED_CUSTOM]"
+        assert count == 1
+
+    def test_configured_typed_secret_collision_retains_literal_case_intent(self):
+        # Synthetic low-entropy token used only to exercise the built-in pattern.
+        token = "ghp_" + "a" * 36
+        variant = token.upper()
+        def session():
+            return {"messages": [{"content": f"{token} {variant}"}]}
+
+        ordinary, _, _ = redact_session(session())
+        assert ordinary["messages"][0]["content"] == f"[REDACTED_GITHUB_TOKEN] {variant}"
+        configured, _, _ = redact_session(session(), custom_strings=[token])
+        assert configured["messages"][0]["content"] == (
+            "[REDACTED_GITHUB_TOKEN] [REDACTED_CUSTOM]"
+        )
+
+    def test_plain_jsonl_export_removes_configured_case_variant(self, tmp_path, monkeypatch,
+                                                                mock_anonymizer):
+        import json
+        from clawjournal.cli import export_to_jsonl
+
+        marker = "CJ-T12-PERSONAL-ALPHA"
+        session = {
+            "session_id": "synthetic-custom",
+            "project": "public",
+            "model": "gemini-4-hydrogen-low",
+            "messages": [{"role": "user", "content": marker.lower()}],
+        }
+        monkeypatch.setattr(
+            "clawjournal.cli.parse_project_sessions", lambda *a, **kw: [session]
+        )
+        output = tmp_path / "synthetic.jsonl"
+        meta = export_to_jsonl(
+            [{"dir_name": "public", "display_name": "public"}],
+            output,
+            mock_anonymizer,
+            custom_strings=[marker],
+        )
+        row = json.loads(output.read_text())
+        assert row["messages"][0]["content"] == "[REDACTED_CUSTOM]"
+        assert meta["redactions"] == 1
 
     def test_no_content_fields_skipped(self):
         session = {

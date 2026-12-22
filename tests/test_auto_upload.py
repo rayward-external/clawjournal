@@ -2266,6 +2266,121 @@ def test_stale_sealed_recovery_is_discarded_so_later_revision_can_progress(
         conn.close()
 
 
+def _custom_matching_profile_hash(conn, config, *, matching_version=None):
+    """Reconstruct the accepted recurring policy digest from explicit inputs."""
+    settings = index_module.get_effective_share_settings(conn, config)
+    policy = {key: settings[key] for key in (
+        "custom_strings", "extra_usernames", "allowlist_entries",
+        "blocked_domains", "excluded_projects",
+    )}
+    if matching_version is not None:
+        policy["custom_matching_version"] = matching_version
+    policy_digest = hashlib.sha256(json.dumps(
+        policy, sort_keys=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+    return auto._keyed_digest("clawjournal-recurring-egress-profile-v1", {
+        "sources": ["claude"], "projects": ["project-one"],
+        "policy_digest": policy_digest, "ai_pii_enabled": False,
+        "ai_backend": None, "api_origin": ORIGIN,
+    })
+
+
+@pytest.mark.parametrize("custom_strings", [[], ["CJ-T12-PERSONAL-ALPHA"]])
+def test_custom_matching_version_only_changes_affected_recurring_profile(
+    isolated_auto_upload, custom_strings,
+):
+    config = _save_scope_config()
+    config["redact_strings"] = custom_strings
+    conn = open_index()
+    try:
+        actual = auto.egress_profile_hash(
+            conn, enrollment_scope={"sources": ["claude"], "projects": ["project-one"]},
+            api_origin=ORIGIN, ai_backend=None, config=config,
+        )
+        legacy = _custom_matching_profile_hash(conn, config)
+        if custom_strings:
+            assert actual != legacy
+            assert actual == _custom_matching_profile_hash(conn, config, matching_version=1)
+        else:
+            assert actual == legacy
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("state,receipt_found", [
+    ("sealed", False), ("submitting", False), ("submitting", True),
+])
+def test_legacy_custom_matching_profile_cannot_resend_unsanitized_artifact(
+    isolated_auto_upload, monkeypatch, state, receipt_found,
+):
+    config = _save_scope_config()
+    config["redact_strings"] = ["CJ-T12-PERSONAL-ALPHA"]
+    config_module.save_config(config)
+    conn = open_index()
+    _seed_released_session(conn, isolated_auto_upload["root"])
+    enrollment = _save_enabled_enrollment(conn, config)
+    # Exact pre-fix recurring authorization: the values were in the profile,
+    # but the semantics of the matcher were not versioned.
+    legacy_hash = _custom_matching_profile_hash(conn, config)
+    assert update_auto_upload_enrollment(
+        conn, expected_generation=int(enrollment["generation"]),
+        egress_profile_hash=legacy_hash,
+    )
+    share_id, artifact_path = _create_pending_share(
+        conn, isolated_auto_upload["install"], session_id="session-one",
+        enrollment_id="server-enrollment-1", state=state,
+    )
+    with zipfile.ZipFile(artifact_path, "w") as archive:
+        archive.writestr("sessions.jsonl", json.dumps({
+            "session_id": "session-one",
+            "messages": [{"role": "user", "content": "cj-t12-personal-alpha"}],
+        }) + "\n")
+    original_bytes = artifact_path.read_bytes()
+    conn.execute("UPDATE shares SET sealed_artifact_sha256=? WHERE share_id=?",
+                 (hashlib.sha256(original_bytes).hexdigest(), share_id))
+    conn.commit()
+    conn.close()
+    write_credentials(_credentials())
+    _patch_runner_host(monkeypatch)
+    _patch_strict_scanner(monkeypatch)
+    lookups, posts_with_unredacted_literal = [], []
+
+    def lookup(*_args, **kwargs):
+        lookups.append(kwargs["client_submission_id"])
+        if receipt_found:
+            return {"receipt_id": "synthetic-existing-receipt",
+                    "accepted_at": "2026-07-15T11:00:00+00:00", "status": "accepted"}
+        raise RecurringServiceError("receipt_not_found", "synthetic not found", status=404)
+
+    def inspect_post(*_args, **kwargs):
+        with zipfile.ZipFile(kwargs["artifact_path"]) as archive:
+            posts_with_unredacted_literal.append(
+                b"cj-t12-personal-alpha" in archive.read("sessions.jsonl")
+            )
+        return {"receipt_id": "synthetic-forbidden-post",
+                "accepted_at": "2026-07-15T11:00:00+00:00", "status": "accepted"}
+
+    monkeypatch.setattr(auto, "lookup_receipt", lookup)
+    monkeypatch.setattr(auto, "submit_artifact", inspect_post)
+    result = auto.run_cycle(force=True)
+    assert posts_with_unredacted_literal == []
+    assert bool(lookups) is (state == "submitting")
+    assert artifact_path.read_bytes() == original_bytes
+    conn = open_index()
+    try:
+        row = conn.execute(
+            "SELECT submission_state, hosted_receipt_id FROM shares WHERE share_id=?", (share_id,)
+        ).fetchone()
+        if receipt_found:
+            assert result["code"] == "uploaded"
+            assert tuple(row) == ("accepted", "synthetic-existing-receipt")
+        else:
+            assert result["code"] == "profile_changed"
+            assert tuple(row) == ("sealed", None)
+    finally:
+        conn.close()
+
+
 def test_run_cycle_reports_scanner_busy_distinctly(
     isolated_auto_upload,
     monkeypatch,
@@ -4309,14 +4424,24 @@ def test_non_rotating_update_preserves_unused_manual_verified_email_token(
     assert config_module.load_config().get("verified_email_token") == "valid-manual-token"
 
 
+@pytest.mark.parametrize("legacy_custom_matching", [False, True])
 def test_reauthorization_discards_same_enrollment_sealed_artifact_after_patch(
     isolated_auto_upload,
     monkeypatch,
+    legacy_custom_matching,
 ):
     config = _save_scope_config()
+    if legacy_custom_matching:
+        config["redact_strings"] = ["CJ-T12-PERSONAL-ALPHA"]
+        config_module.save_config(config)
     conn = open_index()
     _seed_released_session(conn, isolated_auto_upload["root"])
     _save_enabled_enrollment(conn, config)
+    if legacy_custom_matching:
+        assert update_auto_upload_enrollment(
+            conn, expected_generation=1,
+            egress_profile_hash=_custom_matching_profile_hash(conn, config),
+        )
     share_id, artifact_path = _create_pending_share(
         conn,
         isolated_auto_upload["install"],
@@ -4355,6 +4480,10 @@ def test_reauthorization_discards_same_enrollment_sealed_artifact_after_patch(
         ).fetchone() is None
         enrollment = get_auto_upload_enrollment(conn)
         assert enrollment["authorization_revision"] == 2
+        if legacy_custom_matching:
+            assert enrollment["egress_profile_hash"] == _custom_matching_profile_hash(
+                conn, config, matching_version=1,
+            )
     finally:
         conn.close()
 

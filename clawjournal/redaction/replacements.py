@@ -64,9 +64,12 @@ class ReplacementMap(dict[str, str]):
         super().__init__()
         self.email_fragments: dict[str, str] = {}
         self.url_userinfo: dict[str, str] = {}
+        # Configured literals retain their matching policy even if the same
+        # value also has an independently detected typed replacement.
+        self.custom_literals: set[str] = set()
 
     def __bool__(self) -> bool:
-        return bool(len(self) or self.email_fragments or self.url_userinfo)
+        return bool(len(self) or self.email_fragments or self.url_userinfo or self.custom_literals)
 
     def add(self, value: str, replacement: str) -> None:
         """Keep the first finding, except that credential evidence wins."""
@@ -91,6 +94,7 @@ class ReplacementMap(dict[str, str]):
         if isinstance(other, ReplacementMap):
             self.email_fragments.update(other.email_fragments)
             self.url_userinfo.update(other.url_userinfo)
+            self.custom_literals.update(other.custom_literals)
 
 
 def replace_email_fragments(text: str, fragments: dict[str, str], *, ignore_case: bool = False,
