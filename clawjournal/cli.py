@@ -653,6 +653,7 @@ def _local_export_sessions(
             session = session.copy()
             session.pop("project_memberships", None)
             session.pop("_antigravity_compact_ownership_verified", None)
+            session.pop("_antigravity_full_log_unreadable", None)
         yield session
 
 
