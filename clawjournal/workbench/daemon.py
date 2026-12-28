@@ -1176,14 +1176,16 @@ class Scanner:
         revalidated_session_ids: set[str] = set()
         conn = open_index()
 
-        def publish_unresolved_ownership() -> None:
+        def publish_unresolved_ownership(*, discovery: bool = False) -> None:
             if antigravity_outcome is not None and (
                 antigravity_outcome.unresolved_ids or antigravity_outcome.parents
                 or antigravity_outcome.source_unavailable
+                or (discovery and antigravity_outcome.metadata_only_memberships)
             ):
                 mark_antigravity_ownership_unresolved(
                     conn, antigravity_outcome.unresolved_ids,
                     parents=antigravity_outcome.parents,
+                    metadata_only_memberships=antigravity_outcome.metadata_only_memberships if discovery else None,
                     source_unavailable=antigravity_outcome.source_unavailable,
                 )
         try:
@@ -1230,7 +1232,7 @@ class Scanner:
                 )
             # Publish before the first project parse, even if discovery returned
             # no projects. Prior indexed rows must lose eligibility immediately.
-            publish_unresolved_ownership()
+            publish_unresolved_ownership(discovery=True)
 
             relevant_projects = []
             for project in projects:
@@ -3287,6 +3289,14 @@ def _apply_upload_pii_redactions(
     }
 
 
+class _ShareOwnershipChanged(Exception):
+    """Carry the ownership conflict through the AI review callback."""
+
+    def __init__(self, error: dict[str, Any]):
+        super().__init__(error["error"])
+        self.error = error
+
+
 def finalize_share_export_for_upload(
     export_dir: Path,
     manifest: dict[str, Any],
@@ -3323,6 +3333,20 @@ def finalize_share_export_for_upload(
     if not sessions_file.exists():
         return {"error": "Export failed — no sessions file.", "status": 500}, manifest
 
+    def check_ai_ownership() -> None:
+        if before_ai_call is not None:
+            before_ai_call()
+        error = _packaged_antigravity_ownership_error(conn, manifest)
+        if error:
+            raise _ShareOwnershipChanged(error)
+
+    # The provider receives trace text before the final ZIP checks. Use the
+    # per-batch gate for both CLI and daemon exports, leaving unrelated shares
+    # on their existing worker and control paths.
+    check_ownership = ai_pii and (
+        "antigravity_ownership_scope_digests" in manifest
+        or any(row.get("source") == ANTIGRAVITY_SOURCE for row in manifest.get("sessions", []))
+    )
     _emit_packaging_stage(progress, "pii_review")
     pii_started = time.perf_counter()
     try:
@@ -3330,7 +3354,7 @@ def finalize_share_export_for_upload(
             sessions_file,
             ai_pii=ai_pii,
             backend=ai_backend,
-            before_ai_call=before_ai_call,
+            before_ai_call=check_ai_ownership if check_ownership else before_ai_call,
         )
         # A PII decision on model metadata must also update its mirrored
         # manifest summary before the final mandatory artifact scan.
@@ -3346,6 +3370,9 @@ def finalize_share_export_for_upload(
                 pii_summary["workers"],
                 pii_summary["agent_timeout_seconds"],
             )
+    except _ShareOwnershipChanged as exc:
+        _record_elapsed_ms(timings_ms, "pii_review", pii_started)
+        return exc.error, manifest
     except Exception as exc:
         from ..auto_upload import ControlChanged
         from ..redaction.pii import _AgentCallGateError

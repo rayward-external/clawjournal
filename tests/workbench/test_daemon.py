@@ -7,7 +7,7 @@ import sqlite3
 import time
 import urllib.error
 import zipfile
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
 from io import BytesIO
@@ -19,6 +19,7 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
+from clawjournal.redaction.pii import review_session_pii_hybrid
 from clawjournal.workbench.daemon import (
     ScanBusyError,
     Scanner,
@@ -9220,6 +9221,52 @@ def _widen_compact_draft_scope(conn, session_id):
     conn.execute("UPDATE sessions SET project_memberships = ? WHERE session_id = ?",
                  (json.dumps(["antigravity:public", "antigravity:private"]), session_id))
     conn.commit()
+
+
+@pytest.mark.parametrize("change", ["before_first_batch", "between_batches", "unchanged"])
+def test_antigravity_ownership_checked_before_each_ai_batch(
+    mutable_antigravity_draft, monkeypatch, change,
+):
+    from clawjournal.redaction import pii
+    from clawjournal.workbench import daemon, index
+
+    conn, sid, share_id, settings, _ = mutable_antigravity_draft
+    requests = []
+    caller_gate = MagicMock()
+
+    def progress(stage):
+        if stage == "pii_review" and change == "before_first_batch":
+            with closing(open_index()) as other:
+                index.mark_antigravity_ownership_unresolved(other, [sid])
+
+    def provider(cwd, **kwargs):
+        requests.append((cwd / "texts_to_review.jsonl").read_text(encoding="utf-8"))
+        if len(requests) == 1 and change == "between_batches":
+            # A new, verified workspace changes scope without editing messages.
+            with closing(open_index()) as other:
+                row = index.read_blob(sid)
+                row["project_memberships"].append("antigravity:additional")
+                index.upsert_sessions(other, [row])
+        return SimpleNamespace(stdout="[]")
+
+    # Restore the hybrid reviewer mocked by index_setup, stubbing only its
+    # provider and batch size so the real per-call control path runs.
+    monkeypatch.setattr(pii, "review_session_pii_hybrid", review_session_pii_hybrid)
+    monkeypatch.setattr(pii, "_split_into_batches", lambda items: [items[:1], items[1:]])
+    monkeypatch.setattr(pii, "resolve_backend", lambda _: "codex")
+    monkeypatch.setattr(pii, "run_default_agent_task", provider)
+    _, _, error = daemon._prepare_share_export_for_upload(
+        conn, share_id, index.get_share(conn, share_id), settings,
+        ai_pii_review_enabled=True, progress=progress,
+        before_ai_call=None if change == "before_first_batch" else caller_gate,
+    )
+    if change == "unchanged":
+        assert not error and len(requests) == caller_gate.call_count == 2
+    else:
+        assert len(requests) == (0 if change == "before_first_batch" else 1)
+        assert error["status"] == 409
+        assert error["block_reason"] == "antigravity-ownership-unverified"
+        assert error["blocked_sessions"][0]["session_id"] == sid
 
 
 def test_antigravity_mutable_cache_rechecks_legacy_compact_ownership(mutable_antigravity_draft):

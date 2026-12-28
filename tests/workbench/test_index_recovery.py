@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from threading import Thread
 
@@ -128,6 +129,48 @@ def test_guided_rebuild_preserves_unresolved_antigravity_ids_and_descendants(rec
         assert tuple(row) == ("approved", "Keep my review", "pending_review")
     finally:
         rebuilt.close()
+
+
+def test_guided_rebuild_detects_lost_antigravity_workspace(recovery_install):
+    public = "antigravity:public"
+    private = "antigravity:private"
+    unknown = "antigravity:unknown"
+    root = {
+        **_session(), "session_id": "root", "source": "antigravity",
+        "project": public, "project_memberships": [public, private],
+    }
+    child = {**root, "session_id": "child", "parent_session_id": "root"}
+    other = {
+        **root, "session_id": "other", "project": unknown, "project_memberships": [unknown],
+    }
+    with closing(index_module.open_index()) as conn:
+        index_module.upsert_sessions(conn, [root, child, other])
+        index_module.update_session(conn, "root", status="approved")
+        index_module.set_hold_state(conn, "root", "released", changed_by="user")
+        assert not index_module.antigravity_ownership_blockers(conn, ["root", "child"])
+        assert index_module.get_share_ready_stats(conn, excluded_projects=[private])["count"] == 0
+
+    def scan():
+        with closing(index_module.open_index()) as rebuilt:
+            index_module.upsert_sessions(rebuilt, [
+                {**root, "project_memberships": [public, "antigravity:new"]},
+                {**child, "parent_session_id": None},
+                {**other, "project": public, "project_memberships": [public]},
+            ])
+        return {"ok": True}
+
+    result = index_recovery.guided_rebuild(scan)
+    assert result["status"] == "ready"
+    assert any("omitted known workspaces" in warning for warning in result["warnings"])
+    with closing(index_module.open_index()) as rebuilt:
+        assert index_module.get_share_ready_stats(rebuilt, excluded_projects=[private])["count"] == 0
+        assert {row[0] for row in rebuilt.execute(
+            "SELECT session_id FROM antigravity_unresolved_ownership"
+        )} == {"root", "child"}
+        restored = index_module.get_session_detail(rebuilt, "root")
+        assert set(restored["project_memberships"]) == {public, private, "antigravity:new"}
+        assert (restored["review_status"], restored["hold_state"]) == ("approved", "released")
+        assert not index_module.antigravity_ownership_blockers(rebuilt, ["other"])
 
 
 @pytest.mark.parametrize("unreadable_state", [

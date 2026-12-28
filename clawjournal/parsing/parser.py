@@ -6206,6 +6206,7 @@ class AntigravityScanOutcome:
     unresolved_ids: set[str] = dataclasses.field(default_factory=set)
     verified_ids: set[str] = dataclasses.field(default_factory=set)
     parents: dict[str, str | None] = dataclasses.field(default_factory=dict)
+    metadata_only_memberships: dict[str, list[str]] = dataclasses.field(default_factory=dict)
     source_unavailable: bool = False
     _project_index: dict[str, list[dict[str, Any]]] | None = dataclasses.field(default=None, repr=False)
 
@@ -6477,6 +6478,7 @@ def _get_antigravity_project_index(
             outcome.unresolved_ids.clear()
             outcome.verified_ids.clear()
             outcome.parents.clear()
+            outcome.metadata_only_memberships.clear()
             outcome.source_unavailable = False
             outcome._project_index = _build_antigravity_project_index(outcome)
         return outcome._project_index
@@ -6492,7 +6494,10 @@ def _build_antigravity_project_index(outcome: AntigravityScanOutcome | None = No
     try:
         entries = sorted((ANTIGRAVITY_DIR / "brain").iterdir())
     except FileNotFoundError:
-        return index
+        if outcome is None:
+            return index
+        # The summaries and history can outlive the entire log directory.
+        entries = []
     except OSError:
         if outcome is not None:
             outcome.source_unavailable = True
@@ -6584,6 +6589,17 @@ def _build_antigravity_project_index(outcome: AntigravityScanOutcome | None = No
         if outcome is not None:
             outcome.source_unavailable = True
         return index
+
+    if outcome is not None:
+        # A missing or empty log produces no upsert. Keep positive ownership
+        # evidence for comparison with prior rows, including inherited folders
+        # now that assignments from readable ancestors have been collected.
+        for sid in (summaries.keys() | workspaces.keys()) - transcripts.keys():
+            folders = _antigravity_folders(sid, summaries, workspaces)
+            outcome.metadata_only_memberships[sid] = [
+                _build_antigravity_project_name(folder)
+                for folder in folders if folder != UNKNOWN_ANTIGRAVITY_CWD
+            ]
 
     for conversation_id, (path, size) in transcripts.items():
         summary = summaries[conversation_id]
