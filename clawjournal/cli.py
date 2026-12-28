@@ -654,6 +654,7 @@ def _local_export_sessions(
             session.pop("project_memberships", None)
             session.pop("_antigravity_compact_ownership_verified", None)
             session.pop("_antigravity_full_log_unreadable", None)
+            session.pop("_antigravity_unresolved_ancestors", None)
         yield session
 
 
@@ -1782,6 +1783,7 @@ def _run_bundle_export(args) -> None:
     """Export a bundle to disk as JSONL + manifest."""
     from .redaction.scanner_install import ensure_share_scanners
     from .workbench.index import (
+        antigravity_ownership_blockers,
         export_share_to_disk,
         get_effective_share_settings,
         get_share,
@@ -1897,6 +1899,17 @@ def _run_bundle_export(args) -> None:
                 if (export_dir / extra).exists():
                     files.append(extra)
 
+        def check_current_ownership():
+            if not manifest.get("local_copy_only") and antigravity_ownership_blockers(
+                conn,
+                [session["session_id"] for session in manifest.get("sessions", [])],
+                scope_digests=manifest.get("antigravity_ownership_scope_digests"),
+                require_scope_digest=True,
+            ):
+                print("Share blocked: Antigravity ownership changed. Review this share again.")
+                sys.exit(2)
+
+        check_current_ownership()
         # Optional training-format conversion
         training_summary = None
         if getattr(args, "training_format", False) is True:
@@ -1906,6 +1919,7 @@ def _run_bundle_export(args) -> None:
             sessions = load_jsonl_sessions(sessions_path)
             training_summary = convert_sessions_to_training(sessions, training_path)
             files.append("sessions.training.jsonl")
+            check_current_ownership()
 
         if getattr(args, "zip", False) is True:
             zip_path = _write_bundle_zip(export_dir, requested_zip_path, local_copy=bool(manifest.get('local_copy_only')))

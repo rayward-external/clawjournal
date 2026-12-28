@@ -156,12 +156,25 @@ def test_antigravity_saved_review_binds_secondary_workspaces(conn):
     # that still contains a transcript from the removed workspace.
     detail["project_memberships"] = ["antigravity:public"]
     index.upsert_sessions(conn, [detail])
-    with pytest.raises(ReviewSnapshotError, match="workspaces changed"):
+    with pytest.raises(ReviewSnapshotError, match="ownership is unresolved"):
         load_review_snapshot(conn, saved, "test-trace")
     assert index.share_revision_blockers(conn, share_id)
-    assert load_review_snapshot(conn, preview(conn), "test-trace")["project_memberships"] == [
-        "antigravity:public",
-    ]
+    # A narrower observation cannot authorize a fresh review either.
+    with pytest.raises(ReviewSnapshotError, match="ownership is unresolved"):
+        load_review_snapshot(conn, preview(conn), "test-trace")
+    assert set(index.get_session_detail(conn, "test-trace")["project_memberships"]) == {
+        "antigravity:public", "antigravity:private",
+    }
+    detail["project_memberships"] = ["antigravity:public", "antigravity:private"]
+    accepted = set()
+    index.upsert_sessions(
+        conn, [detail], ownership_verified_ids={"test-trace"}, revalidated_session_ids=accepted,
+    )
+    assert accepted == {"test-trace"}
+    index.resolve_antigravity_ownership(conn, accepted)
+    assert set(load_review_snapshot(conn, preview(conn), "test-trace")["project_memberships"]) == {
+        "antigravity:public", "antigravity:private",
+    }
 
 
 def test_snapshot_cannot_be_substituted_for_a_different_trace(conn):
@@ -504,3 +517,41 @@ def test_even_a_complete_scan_attestation_cannot_make_a_local_copy_uploadable():
                                'converged': True, 'bypassed': False, 'binary_missing': False}}}
     assert _manifest_is_finalized_for_upload(manifest)
     assert not _manifest_is_finalized_for_upload({**manifest, 'local_copy_only': True})
+
+
+def test_antigravity_saved_review_binds_parent_with_identical_workspaces(conn):
+    detail = {
+        **trace(), "source": "antigravity", "project": "antigravity:public",
+        "project_memberships": ["antigravity:public"],
+        "raw_source_path": "/synthetic/child/transcript_full.jsonl",
+        "parent_session_id": "first-parent",
+    }
+    parents = [
+        {**detail, "session_id": sid, "parent_session_id": None,
+         "raw_source_path": f"/synthetic/{sid}/transcript_full.jsonl"}
+        for sid in ("first-parent", "second-parent")
+    ]
+    index.upsert_sessions(conn, [*parents, detail])
+    saved = preview(conn)
+    before = index.get_session_detail(conn, "test-trace")
+    index.upsert_sessions(conn, [{**detail, "parent_session_id": "second-parent"}])
+    after = index.get_session_detail(conn, "test-trace")
+    assert before["content_revision"] == after["content_revision"]
+    assert after["parent_session_id"] == "second-parent"
+    with pytest.raises(ReviewSnapshotError, match="ownership|parent"):
+        load_review_snapshot(conn, saved, "test-trace")
+    assert load_review_snapshot(conn, preview(conn), "test-trace")["parent_session_id"] == "second-parent"
+
+
+def test_antigravity_review_cannot_move_to_another_native_directory(conn):
+    row = dict(trace(), source="antigravity", project="antigravity:public",
+               project_memberships=["antigravity:public"],
+               raw_source_path="/synthetic/one/transcript_full.jsonl")
+    index.upsert_sessions(conn, [row])
+    saved = preview(conn)
+    share = create(conn, saved)
+    index.upsert_sessions(conn, [dict(row, raw_source_path="/synthetic/two/transcript_full.jsonl")])
+    with pytest.raises(ReviewSnapshotError, match="directory"):
+        load_review_snapshot(conn, saved, "test-trace")
+    assert index.share_revision_blockers(conn, share)
+    assert load_review_snapshot(conn, preview(conn), "test-trace")["raw_source_path"].startswith("/synthetic/two/")

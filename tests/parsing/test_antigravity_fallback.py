@@ -15,6 +15,8 @@ PRIVATE = "/workspace/private"
 SESSION = "11111111-2222-4333-8444-555555555555"
 PARENT = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 SAFE = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+CHILD = "cccccccc-dddd-4eee-8fff-000000000000"
+GRANDCHILD = "dddddddd-eeee-4fff-8000-111111111111"
 
 
 @pytest.fixture
@@ -89,6 +91,24 @@ def _set_summary_parent(home, session, parent):
         )
 
 
+def _deny_full_access(monkeypatch, full, method):
+    original = getattr(Path, method)
+
+    def deny(path, *args, **kwargs):
+        if path == full:
+            raise PermissionError(f"synthetic full transcript {method} denied")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, method, deny)
+
+
+def _add_descendant(home, sid, parent):
+    with sqlite3.connect(home / "conversation_summaries.db") as conn:
+        conn.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                     (sid, json.dumps([f"file://{PUBLIC}"]), parent))
+    _transcript(home, "transcript_full.jsonl", _turn("Descendant prompt", "Descendant answer"), session=sid)
+
+
 def _add_safe_root(home):
     with sqlite3.connect(home / "conversation_summaries.db") as conn:
         conn.execute(
@@ -98,7 +118,7 @@ def _add_safe_root(home):
     _transcript(home, "transcript_full.jsonl", _turn("Read a public fixture", "Safe answer."), session=SAFE)
 
 
-@pytest.mark.parametrize("damage", ["unreadable", "missing", "empty", "malformed", "no-messages"])
+@pytest.mark.parametrize("damage", ["unreadable", "stat-denied", "missing", "empty", "malformed", "no-messages"])
 def test_fresh_import_cannot_share_a_stale_compact_child(
     antigravity_home, mock_anonymizer, fallback_index, monkeypatch, damage,
 ):
@@ -111,15 +131,8 @@ def test_fresh_import_cannot_share_a_stale_compact_child(
         _step(1, "MODEL", "PLANNER_RESPONSE", "Private child answer."),
     ])
     _transcript(antigravity_home, "transcript.jsonl", _turn("Public root", "Stale compact canary."))
-    if damage == "unreadable":
-        open_file = Path.open
-
-        def deny_full(path, *args, **kwargs):
-            if path == full:
-                raise PermissionError("synthetic unreadable full transcript")
-            return open_file(path, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "open", deny_full)
+    if damage in {"unreadable", "stat-denied"}:
+        _deny_full_access(monkeypatch, full, "stat" if damage == "stat-denied" else "open")
     elif damage == "missing":
         full.unlink()
     elif damage == "empty":
@@ -136,6 +149,10 @@ def test_fresh_import_cannot_share_a_stale_compact_child(
     # actual transcript provenance. It must never reach a plain export either.
     candidate = next(row for row in rows if row["session_id"] == SESSION)
     assert candidate["raw_source_path"].endswith("transcript.jsonl")
+    if damage in {"unreadable", "stat-denied"}:
+        assert candidate["_antigravity_full_log_unreadable"] is True
+    else:
+        assert "_antigravity_full_log_unreadable" not in candidate
     plain_rows = list(_local_export_sessions(rows, None))
     assert SESSION not in {row["session_id"] for row in plain_rows}
     assert all("_antigravity_ownership_unconfirmed" not in row for row in plain_rows)
@@ -206,11 +223,16 @@ def test_fresh_compact_with_established_public_ancestry_can_be_shared(
 
 
 def test_legacy_compact_row_cannot_create_new_share_without_independent_ownership(
-    antigravity_home, mock_anonymizer, fallback_index,
+    antigravity_home, mock_anonymizer, fallback_index, monkeypatch,
 ):
     from clawjournal.workbench import index, review_snapshots
 
     _add_safe_root(antigravity_home)
+    # Establish the future parent's workspace from the initial import, so
+    # later lineage confirmation does not discard any historical workspace.
+    with sqlite3.connect(antigravity_home / "conversation_summaries.db") as conn:
+        conn.execute("UPDATE conversation_summaries SET workspace_uris=? WHERE conversation_id=?",
+                     (json.dumps([f"file://{PUBLIC}"]), SAFE))
     _transcript(antigravity_home, "transcript_full.jsonl", _turn("Private parent", "Private answer"), session=PARENT)
     _transcript(antigravity_home, "transcript_full.jsonl", []).write_bytes(b"{corrupted\n")
     _transcript(antigravity_home, "transcript.jsonl", _turn("Public root", "Legacy compact canary."))
@@ -231,12 +253,18 @@ def test_legacy_compact_row_cannot_create_new_share_without_independent_ownershi
     ready = index.get_share_ready_stats(fallback_index, include_unapproved=True)
     assert SESSION not in {row["session_id"] for row in ready["sessions"]}
     old_snapshot = review_snapshots.save_review_snapshot(fallback_index, index.get_session_detail(fallback_index, SESSION))
-    share_id = index.create_share(fallback_index, [SESSION], review_snapshot_ids={SESSION: old_snapshot})
+    with pytest.raises(index.RevisionConflictError):
+        index.create_share(fallback_index, [SESSION], review_snapshot_ids={SESSION: old_snapshot})
+    # Simulate a legacy share created before ownership was checked at creation.
+    with monkeypatch.context() as legacy_creation:
+        legacy_creation.setattr(index, "antigravity_ownership_blockers", lambda *_a, **_kw: [])
+        share_id = index.create_share(fallback_index, [SESSION], review_snapshot_ids={SESSION: old_snapshot})
     export_dir, manifest = index.export_share_to_disk(
         fallback_index, share_id, index.get_share(fallback_index, share_id),
         excluded_projects=["antigravity:private"],
     )
-    assert manifest["block_reason"] == "antigravity-ownership-unverified"
+    assert manifest["block_reason"] == "revision_conflict"
+    assert "ownership is unresolved" in manifest["blocked_sessions"][0]["reason"]
     payload = export_dir / "sessions.jsonl"
     assert not payload.exists() or "Legacy compact canary" not in payload.read_text()
     assert blob.read_bytes() == original
@@ -244,17 +272,24 @@ def test_legacy_compact_row_cannot_create_new_share_without_independent_ownershi
     # Independently confirm the parent with the same project membership and
     # identical messages. The old reviewed snapshot still lacks ownership
     # proof and cannot silently acquire it from the newly indexed blob.
-    with sqlite3.connect(antigravity_home / "conversation_summaries.db") as conn:
-        conn.execute("UPDATE conversation_summaries SET workspace_uris=? WHERE conversation_id=?",
-                     (json.dumps([f"file://{PUBLIC}"]), SAFE))
     _set_summary_parent(antigravity_home, SESSION, SAFE)
-    index.upsert_sessions(fallback_index, _sessions(mock_anonymizer))
+    outcome = parser.AntigravityScanOutcome()
+    rescanned = _sessions_with_outcome(mock_anonymizer, outcome)
+    revalidated = set()
+    index.upsert_sessions(
+        fallback_index, rescanned, ownership_verified_ids=outcome.verified_ids,
+        revalidated_session_ids=revalidated,
+    )
+    index.resolve_antigravity_ownership(
+        fallback_index, revalidated, unresolved_session_ids=outcome.unresolved_ids,
+    )
     confirmed = index.get_session_detail(fallback_index, SESSION)
     assert confirmed["content_revision"] == before["content_revision"]
     assert confirmed["review_status"] == "approved"
     assert confirmed["_antigravity_compact_ownership_verified"] is True
     _, stale = index.export_share_to_disk(fallback_index, share_id, index.get_share(fallback_index, share_id))
-    assert stale["block_reason"] == "antigravity-ownership-unverified"
+    assert stale["block_reason"] == "revision_conflict"
+    assert "parent changed" in stale["blocked_sessions"][0]["reason"]
     new_snapshot = review_snapshots.save_review_snapshot(fallback_index, confirmed)
     new_share = index.create_share(fallback_index, [SESSION], review_snapshot_ids={SESSION: new_snapshot})
     _, valid = index.export_share_to_disk(fallback_index, new_share, index.get_share(fallback_index, new_share))
@@ -285,7 +320,15 @@ def test_hosted_lineage_preflight_requires_verified_compact_ownership(
     detail = index.get_session_detail(fallback_index, SESSION)
     assert bool(detail.get("_antigravity_compact_ownership_verified")) is verified
     snapshot = review_snapshots.save_review_snapshot(fallback_index, detail)
-    share_id = index.create_share(fallback_index, [SESSION], review_snapshot_ids={SESSION: snapshot})
+    if verified:
+        share_id = index.create_share(fallback_index, [SESSION], review_snapshot_ids={SESSION: snapshot})
+    else:
+        # Exercise the hosted preflight against a share from the old client.
+        with pytest.raises(index.RevisionConflictError):
+            index.create_share(fallback_index, [SESSION], review_snapshot_ids={SESSION: snapshot})
+        with monkeypatch.context() as legacy_creation:
+            legacy_creation.setattr(index, "antigravity_ownership_blockers", lambda *_a, **_kw: [])
+            share_id = index.create_share(fallback_index, [SESSION], review_snapshot_ids={SESSION: snapshot})
     if rescanned:
         # Current metadata can establish ownership without changing prompt or
         # response bytes. The earlier reviewed snapshot remains unverified.
@@ -561,6 +604,33 @@ def test_descendant_of_conflicting_conversation_is_held_back(
     assert index.get_session_detail(fallback_index, SAFE) is not None
 
 
+def test_plain_upsert_restricts_only_observed_conflicting_ancestors(
+    antigravity_home, mock_anonymizer, fallback_index,
+):
+    from clawjournal.cli import _local_export_sessions
+    from clawjournal.workbench import index
+
+    _add_safe_root(antigravity_home)
+    _transcript(antigravity_home, "transcript_full.jsonl", _turn("Public root", "Original answer"))
+    _transcript(antigravity_home, "transcript_full.jsonl", _turn("Private root", "Private answer"), session=PARENT)
+    _add_descendant(antigravity_home, CHILD, SESSION)
+    _add_descendant(antigravity_home, GRANDCHILD, CHILD)
+    index.upsert_sessions(fallback_index, _sessions(mock_anonymizer))
+
+    def ready():
+        rows = index.get_share_ready_stats(fallback_index, include_unapproved=True)["sessions"]
+        return {row["session_id"] for row in rows}
+
+    assert ready() == {SESSION, CHILD, GRANDCHILD, SAFE, PARENT}
+    _conflicting_variants(antigravity_home)
+    rows = _sessions(mock_anonymizer)
+    assert SESSION not in {row["session_id"] for row in rows}
+    assert {row["session_id"] for row in _local_export_sessions(rows, None)} == {SAFE, PARENT}
+    # Even a single surviving grandchild carries the observed root conflict.
+    index.upsert_sessions(fallback_index, [row for row in rows if row["session_id"] == GRANDCHILD])
+    assert ready() == {SAFE, PARENT}
+
+
 def test_changing_conversation_does_not_defer_the_others(antigravity_home, mock_anonymizer, monkeypatch):
     _add_safe_root(antigravity_home)
     full = _transcript(antigravity_home, "transcript_full.jsonl", _turn("Read quartz", "full"))
@@ -675,8 +745,9 @@ def test_compact_fallback_cannot_drop_indexed_excluded_parent(
             assert retained[field] == before[field]
         assert blob_path.read_bytes() == blob_bytes
 
+@pytest.mark.parametrize("damage", ["missing", "empty", "malformed"])
 def test_index_accepts_compact_fallback_when_ownership_is_unchanged(
-    antigravity_home, mock_anonymizer, monkeypatch, tmp_path,
+    antigravity_home, mock_anonymizer, monkeypatch, tmp_path, damage,
 ):
     from contextlib import closing
     from clawjournal.workbench import index
@@ -690,9 +761,14 @@ def test_index_accepts_compact_fallback_when_ownership_is_unchanged(
         index.upsert_sessions(conn, _sessions(mock_anonymizer))
         before = index.get_session_detail(conn, SESSION)
         assert before["raw_source_path"] == str(full)
-        full.unlink()
+        if damage == "missing":
+            full.unlink()
+        else:
+            full.write_bytes(b"" if damage == "empty" else b"{corrupt\n")
         deferred = set()
-        index.upsert_sessions(conn, _sessions(mock_anonymizer), deferred_session_ids=deferred)
+        candidates = _sessions(mock_anonymizer)
+        assert "_antigravity_full_log_unreadable" not in candidates[0]
+        index.upsert_sessions(conn, candidates, deferred_session_ids=deferred)
         after = index.get_session_detail(conn, SESSION)
         assert not deferred
         assert after["raw_source_path"] == str(compact)
@@ -701,8 +777,9 @@ def test_index_accepts_compact_fallback_when_ownership_is_unchanged(
         assert "_antigravity_ownership_unconfirmed" not in after
 
 
+@pytest.mark.parametrize("method", ["open", "stat"])
 def test_unreadable_full_does_not_replace_indexed_full_trace(
-    antigravity_home, mock_anonymizer, fallback_index, monkeypatch,
+    antigravity_home, mock_anonymizer, fallback_index, monkeypatch, method,
 ):
     """A read error on a full log that still exists keeps the reviewed row."""
     from clawjournal.workbench import index
@@ -718,16 +795,10 @@ def test_unreadable_full_does_not_replace_indexed_full_trace(
     before = row()
     assert before["raw_source_path"] == str(full)
     blob_bytes = Path(before["blob_path"]).read_bytes()
-    open_file = Path.open
-
-    def deny_full(path, *args, **kwargs):
-        if path == full:
-            raise PermissionError("synthetic unreadable full transcript")
-        return open_file(path, *args, **kwargs)
-
     with monkeypatch.context() as patched:
-        patched.setattr(Path, "open", deny_full)
+        _deny_full_access(patched, full, method)
         proposed = _sessions(mock_anonymizer)
+    assert full.is_file()
     assert [candidate["raw_source_path"] for candidate in proposed] == [str(compact)]
     assert proposed[0]["_antigravity_full_log_unreadable"] is True
 
@@ -748,8 +819,9 @@ def test_unreadable_full_does_not_replace_indexed_full_trace(
     assert row()["raw_source_path"] == str(compact)
 
 
+@pytest.mark.parametrize("method", ["open", "stat"])
 def test_unreadable_full_marker_is_not_stored_or_exported(
-    antigravity_home, mock_anonymizer, fallback_index, monkeypatch,
+    antigravity_home, mock_anonymizer, fallback_index, monkeypatch, method,
 ):
     from clawjournal.cli import _local_export_sessions
     from clawjournal.workbench import index
@@ -758,15 +830,8 @@ def test_unreadable_full_marker_is_not_stored_or_exported(
     _set_summary_parent(antigravity_home, SESSION, SAFE)
     full = _transcript(antigravity_home, "transcript_full.jsonl", _turn("Public root", "Full answer."))
     _transcript(antigravity_home, "transcript.jsonl", _turn("Public root", "Recovered answer."))
-    open_file = Path.open
-
-    def deny_full(path, *args, **kwargs):
-        if path == full:
-            raise PermissionError("synthetic unreadable full transcript")
-        return open_file(path, *args, **kwargs)
-
     with monkeypatch.context() as patched:
-        patched.setattr(Path, "open", deny_full)
+        _deny_full_access(patched, full, method)
         rows = _sessions(mock_anonymizer)
     candidate = next(row for row in rows if row["session_id"] == SESSION)
     assert candidate["_antigravity_full_log_unreadable"] is True
@@ -831,3 +896,176 @@ def test_deferred_scope_change_cannot_leave_compact_trace_shareable(
     # Repeating the scan is stable.
     index.upsert_sessions(fallback_index, _sessions(mock_anonymizer))
     assert row() == after
+
+
+
+def test_transient_stat_denial_after_discovery_stamp_preserves_indexed_full(
+    antigravity_home, mock_anonymizer, fallback_index, monkeypatch,
+):
+    from clawjournal.workbench import index
+
+    full = _transcript(antigravity_home, "transcript_full.jsonl", _turn("Public root", "Full answer."))
+    _transcript(antigravity_home, "transcript.jsonl", _turn("Public root", "Cut answer."))
+    index.upsert_sessions(fallback_index, _sessions(mock_anonymizer))
+    index.update_session(fallback_index, SESSION, status="approved")
+    before = dict(fallback_index.execute("SELECT * FROM sessions WHERE session_id = ?", (SESSION,)).fetchone())
+    blob = Path(before["blob_path"]).read_bytes()
+    original_stamp = parser._antigravity_log_stamps
+    original_stat = Path.stat
+    armed = denied = False
+
+    def arm_after_stamp(path):
+        nonlocal armed
+        result = original_stamp(path)
+        if path.name == SESSION and not denied:
+            armed = True
+        return result
+
+    def deny_next_stat(path, *args, **kwargs):
+        nonlocal armed, denied
+        if path == full and armed and not denied:
+            armed, denied = False, True
+            raise PermissionError("synthetic one-shot full metadata denial")
+        return original_stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(parser, "_antigravity_log_stamps", arm_after_stamp)
+        patched.setattr(Path, "stat", deny_next_stat)
+        proposed = _sessions(mock_anonymizer)
+    assert denied
+    # If a compact candidate is returned it must carry the unreadability
+    # marker; equal outer stamps cannot turn a permission error into absence.
+    assert all(row["raw_source_path"] == str(full) or row.get("_antigravity_full_log_unreadable") for row in proposed)
+    index.upsert_sessions(fallback_index, proposed)
+    assert dict(fallback_index.execute("SELECT * FROM sessions WHERE session_id = ?", (SESSION,)).fetchone()) == before
+    assert Path(before["blob_path"]).read_bytes() == blob
+
+
+def _sessions_with_outcome(anonymizer, outcome):
+    return [
+        row
+        for project in discover_projects(source_filter="antigravity", antigravity_outcome=outcome)
+        for row in parse_project_sessions(project["dir_name"], anonymizer, source="antigravity", antigravity_outcome=outcome)
+    ]
+
+
+def test_scan_outcome_records_skipped_conflict_and_descendants_until_recovered(
+    antigravity_home, mock_anonymizer,
+):
+    _add_safe_root(antigravity_home)
+    _transcript(antigravity_home, "transcript_full.jsonl", _turn("Private parent", "Private answer"), session=PARENT)
+    _add_descendant(antigravity_home, CHILD, SESSION)
+    _add_descendant(antigravity_home, GRANDCHILD, CHILD)
+    full = _transcript(antigravity_home, "transcript_full.jsonl", [
+        _step(0, "SYSTEM", "SYSTEM_MESSAGE", f"<SYSTEM_MESSAGE>\n[Message] timestamp=now sender={PARENT} content=Read quartz\n</SYSTEM_MESSAGE>"),
+        _step(1, "MODEL", "PLANNER_RESPONSE", "Private answer"),
+    ])
+    with full.open("a", encoding="utf-8") as handle:
+        handle.write("{broken step\n")
+    _transcript(antigravity_home, "transcript.jsonl", _turn("Public root", "Stale compact answer"))
+    outcome = parser.AntigravityScanOutcome()
+    rows = _sessions_with_outcome(mock_anonymizer, outcome)
+    assert SESSION not in {row["session_id"] for row in rows}
+    assert {SESSION, CHILD, GRANDCHILD} <= outcome.unresolved_ids
+    assert not ({SESSION, CHILD, GRANDCHILD} & outcome.verified_ids)
+    assert {SAFE, PARENT} <= outcome.verified_ids
+    assert outcome.parents[CHILD] == SESSION and outcome.parents[GRANDCHILD] == CHILD
+    assert not outcome.source_unavailable
+
+    _transcript(antigravity_home, "transcript_full.jsonl", _turn("Restored root", "Restored answer"))
+    current = parser.AntigravityScanOutcome()
+    _sessions_with_outcome(mock_anonymizer, current)
+    assert {SESSION, CHILD, GRANDCHILD, SAFE, PARENT} <= current.verified_ids
+    assert not ({SESSION, CHILD, GRANDCHILD} & current.unresolved_ids)
+    assert current.parents[SESSION] is None
+
+
+def test_scan_outcome_permission_restoration_between_discovery_and_parse_is_unresolved(
+    antigravity_home, mock_anonymizer, monkeypatch,
+):
+    _add_safe_root(antigravity_home)
+    _set_summary_parent(antigravity_home, SESSION, SAFE)
+    full = _transcript(antigravity_home, "transcript_full.jsonl", _turn("Public root", "Full answer."))
+    _transcript(antigravity_home, "transcript.jsonl", _turn("Public root", "Cut answer."))
+    _add_descendant(antigravity_home, CHILD, SESSION)
+    outcome = parser.AntigravityScanOutcome()
+    with monkeypatch.context() as patched:
+        _deny_full_access(patched, full, "stat")
+        projects = discover_projects(source_filter="antigravity", antigravity_outcome=outcome)
+    rows = [row for project in projects for row in parse_project_sessions(
+        project["dir_name"], mock_anonymizer, source="antigravity", antigravity_outcome=outcome,
+    )]
+    assert SESSION not in {row["session_id"] for row in rows}
+    assert {SESSION, CHILD} <= outcome.unresolved_ids
+    assert not ({SESSION, CHILD} & outcome.verified_ids)
+    assert SAFE in outcome.verified_ids
+
+    current = parser.AntigravityScanOutcome()
+    rows = _sessions_with_outcome(mock_anonymizer, current)
+    assert next(row for row in rows if row["session_id"] == SESSION)["raw_source_path"] == str(full)
+    assert {SESSION, CHILD} <= current.verified_ids
+    assert not ({SESSION, CHILD} & current.unresolved_ids)
+
+
+def test_scan_outcome_stat_denied_without_usable_alternate_is_local(
+    antigravity_home, mock_anonymizer, monkeypatch,
+):
+    _add_safe_root(antigravity_home)
+    full = _transcript(antigravity_home, "transcript_full.jsonl", _turn("Public root", "Full answer."))
+    _add_descendant(antigravity_home, CHILD, SESSION)
+    outcome = parser.AntigravityScanOutcome()
+    with monkeypatch.context() as patched:
+        _deny_full_access(patched, full, "stat")
+        rows = _sessions_with_outcome(mock_anonymizer, outcome)
+    assert SESSION not in {row["session_id"] for row in rows}
+    assert {SESSION, CHILD} <= outcome.unresolved_ids
+    assert SAFE in outcome.verified_ids
+    assert not outcome.source_unavailable
+
+
+def test_scan_outcome_metadata_failure_distinguishes_absence(antigravity_home, mock_anonymizer, monkeypatch):
+    missing = parser.AntigravityScanOutcome()
+    assert _sessions_with_outcome(mock_anonymizer, missing) == []
+    assert not missing.source_unavailable and not missing.verified_ids
+    _add_safe_root(antigravity_home)
+
+    def deny_metadata():
+        raise PermissionError("synthetic Antigravity metadata denial")
+
+    failed = parser.AntigravityScanOutcome()
+    monkeypatch.setattr(parser, "_load_antigravity_summaries", deny_metadata)
+    assert _sessions_with_outcome(mock_anonymizer, failed) == []
+    assert failed.source_unavailable and not failed.verified_ids
+
+
+def test_scan_outcome_ancestor_changes_invalidate_previous_project_verification(
+    antigravity_home, mock_anonymizer,
+):
+    _add_safe_root(antigravity_home)
+    _set_summary_parent(antigravity_home, SESSION, SAFE)
+    _transcript(antigravity_home, "transcript_full.jsonl", _turn("Public child", "Answer"))
+    _add_descendant(antigravity_home, CHILD, SESSION)
+    outcome = parser.AntigravityScanOutcome()
+    projects = discover_projects(source_filter="antigravity", antigravity_outcome=outcome)
+    parent_project = next(p for p in projects if p["display_name"] == "antigravity:allowed")
+    parse_project_sessions(
+        parent_project["dir_name"], mock_anonymizer, source="antigravity", antigravity_outcome=outcome,
+    )
+    assert SAFE in outcome.verified_ids
+    _transcript(antigravity_home, "transcript_full.jsonl", _turn("Changed parent", "New answer"), session=SAFE)
+    assert parse_project_sessions(
+        PUBLIC, mock_anonymizer, source="antigravity", antigravity_outcome=outcome,
+    ) == []
+    assert {SAFE, SESSION, CHILD} <= outcome.unresolved_ids
+    assert not ({SAFE, SESSION, CHILD} & outcome.verified_ids)
+
+
+def test_scan_outcome_compact_only_root_is_conditional_and_not_verified(
+    antigravity_home, mock_anonymizer,
+):
+    _transcript(antigravity_home, "transcript.jsonl", _turn("Root", "Compact answer"))
+    outcome = parser.AntigravityScanOutcome()
+    rows = _sessions_with_outcome(mock_anonymizer, outcome)
+    assert rows[0]["_antigravity_ownership_unconfirmed"] == "root"
+    assert SESSION not in outcome.verified_ids
+    assert SESSION not in outcome.parents

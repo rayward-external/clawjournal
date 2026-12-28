@@ -8948,3 +8948,461 @@ def test_shell_mailbox_is_redacted_before_preview_and_ai_review(server, monkeypa
         assert reviewer.call_args.args[0]['messages'][0]['content'] == expected
     else:
         reviewer.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["contradictory_ancestor", "source_unavailable"])
+def test_antigravity_scan_preserves_unresolved_ancestor_and_descendant_rows(index_setup, monkeypatch, failure):
+    """A contradictory ancestor withdraws previously indexed descendants."""
+    from clawjournal.parsing import parser
+    from clawjournal.workbench import daemon, index
+
+    home = index_setup / "antigravity"
+    home.mkdir()
+    monkeypatch.setattr(parser, "ANTIGRAVITY_DIR", home)
+    monkeypatch.setattr(parser, "_ANTIGRAVITY_PROJECT_INDEX", {})
+    monkeypatch.setattr(daemon, "run_findings_pipeline", lambda *args, **kwargs: None)
+    root = "11111111-2222-4333-8444-555555555555"
+    child = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    grandchild = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+    private = "cccccccc-dddd-4eee-8fff-111111111111"
+    sibling = "dddddddd-eeee-4fff-8111-222222222222"
+    affected = {root, child, grandchild}
+    with sqlite3.connect(home / "conversation_summaries.db") as db:
+        db.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT, parent_conversation_id TEXT)")
+        db.executemany("INSERT INTO conversation_summaries VALUES (?, ?, ?)", [
+            (sid, json.dumps([f"file:///workspace/{project}"]), parent)
+            for sid, project, parent in ((root, "public", None), (child, "public", root),
+                (grandchild, "public", child), (private, "private", None), (sibling, "public", None))
+        ])
+
+    def step(number, source, kind, text):
+        return {"step_index": number, "source": source, "type": kind,
+                "status": "DONE", "created_at": "2026-01-01T00:00:00Z", "content": text}
+
+    def write(sid, name, rows):
+        path = home / "brain" / sid / ".system_generated" / "logs" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        return path
+
+    safe_turn = [step(0, "USER_EXPLICIT", "USER_INPUT", "<USER_REQUEST>Read a fictional fixture</USER_REQUEST>"),
+                 step(1, "MODEL", "PLANNER_RESPONSE", "Fictional response")]
+    for sid in affected | {private, sibling}:
+        write(sid, "transcript_full.jsonl", safe_turn)
+    scanner = Scanner(source_filter="antigravity")
+    scanner.scan_once()
+    conn = open_index()
+    try:
+        def ready():
+            report = index.get_share_ready_stats(conn, include_unapproved=True,
+                excluded_projects=["antigravity:private"])
+            return {row["session_id"] for row in report["sessions"]}
+        assert affected | {sibling} <= ready()
+        for sid in affected:
+            index.update_session(conn, sid, status="approved")
+        before = {sid: index.get_session_detail(conn, sid) for sid in affected}
+        before_bytes = {sid: Path(row["blob_path"]).read_bytes() for sid, row in before.items()}
+        conn.commit()
+        if failure == "contradictory_ancestor":
+            conflict = write(root, "transcript_full.jsonl", [
+                step(0, "SYSTEM", "SYSTEM_MESSAGE", f"<SYSTEM_MESSAGE>\n[Message] timestamp=now sender={private} content=Read quartz\n</SYSTEM_MESSAGE>"),
+                step(1, "MODEL", "PLANNER_RESPONSE", "Conflicting ancestor"),
+            ])
+            with conflict.open("a", encoding="utf-8") as stream:
+                stream.write("{broken\n")
+            write(root, "transcript.jsonl", safe_turn)
+            scanner.scan_once()
+            assert sibling in ready()
+        else:
+            original_iterdir = Path.iterdir
+            def deny_brain(path):
+                if path == home / "brain":
+                    raise PermissionError("synthetic source unavailable")
+                return original_iterdir(path)
+            with monkeypatch.context() as fault:
+                fault.setattr(Path, "iterdir", deny_brain)
+                scanner.scan_once()
+            assert sibling not in ready()
+        assert not (affected & ready())
+        for sid in affected:
+            current = index.get_session_detail(conn, sid)
+            assert current["content_revision"] == before[sid]["content_revision"]
+            assert current["review_status"] == before[sid]["review_status"]
+            assert Path(current["blob_path"]).read_bytes() == before_bytes[sid]
+        write(root, "transcript_full.jsonl", safe_turn)
+        def fail_one_findings(_conn, sid, *args, **kwargs):
+            if sid == grandchild:
+                raise RuntimeError("synthetic findings failure")
+        with monkeypatch.context() as fault:
+            fault.setattr(daemon, "run_findings_pipeline", fail_one_findings)
+            scanner.scan_once()
+        assert not (affected & ready())  # incomplete scan cannot clear previous restrictions
+        with monkeypatch.context() as fault:
+            fault.setattr(daemon, "link_subagent_hierarchy",
+                          MagicMock(side_effect=sqlite3.OperationalError("synthetic link failure")))
+            report = scanner.scan_once_strict(["antigravity"])
+        assert not report["ok"]
+        assert any(failure["code"] == "link_failed" for failure in report["failures"])
+        assert not (affected & ready())
+        scanner.scan_once()
+        assert affected | {sibling} <= ready()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("late_failure", ["conflicting_full", "metadata_unavailable", "stat_denied"])
+def test_antigravity_scan_rechecks_earlier_ownership_before_resolving_holds(
+    index_setup, monkeypatch, late_failure,
+):
+    """A later project cannot invalidate earlier proof just before hold clearance."""
+    from clawjournal.parsing import parser
+    from clawjournal.workbench import daemon, index
+
+    home = index_setup / "antigravity"
+    home.mkdir()
+    monkeypatch.setattr(parser, "ANTIGRAVITY_DIR", home)
+    monkeypatch.setattr(parser, "_ANTIGRAVITY_PROJECT_INDEX", {})
+    monkeypatch.setattr(daemon, "run_findings_pipeline", lambda *args, **kwargs: None)
+    root = "11111111-2222-4333-8444-555555555555"
+    child = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    grandchild = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+    private = "cccccccc-dddd-4eee-8fff-111111111111"
+    sibling = "dddddddd-eeee-4fff-8111-222222222222"
+    affected = {root, child, grandchild}
+    with sqlite3.connect(home / "conversation_summaries.db") as db:
+        db.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT, parent_conversation_id TEXT)")
+        db.executemany("INSERT INTO conversation_summaries VALUES (?, ?, ?)", [
+            (sid, json.dumps([f"file:///workspace/{project}"]), parent)
+            for sid, project, parent in ((root, "public", None), (child, "public", root),
+                (grandchild, "public", child), (private, "private", None), (sibling, "zzzz", None))
+        ])
+
+    def step(number, source, kind, text):
+        return {"step_index": number, "source": source, "type": kind,
+                "status": "DONE", "created_at": "2026-01-01T00:00:00Z", "content": text}
+
+    def write(sid, name, rows):
+        path = home / "brain" / sid / ".system_generated" / "logs" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        return path
+
+    safe_turn = [step(0, "USER_EXPLICIT", "USER_INPUT", "<USER_REQUEST>Read fictional mineral</USER_REQUEST>"),
+                 step(1, "MODEL", "PLANNER_RESPONSE", "Fictional response")]
+    for sid in affected | {private, sibling}:
+        write(sid, "transcript_full.jsonl", safe_turn)
+
+    def conflict():
+        full = write(root, "transcript_full.jsonl", [
+            step(0, "SYSTEM", "SYSTEM_MESSAGE", f"<SYSTEM_MESSAGE>\n[Message] timestamp=now sender={private} content=Read quartz\n</SYSTEM_MESSAGE>"),
+            step(1, "MODEL", "PLANNER_RESPONSE", "Conflicting ancestor"),
+        ])
+        with full.open("a", encoding="utf-8") as stream:
+            stream.write("{broken\n")
+        write(root, "transcript.jsonl", safe_turn)
+
+    def ready(conn):
+        return {row["session_id"] for row in index.get_share_ready_stats(
+            conn, include_unapproved=True, excluded_projects=["antigravity:private"],
+        )["sessions"]}
+
+    scanner = Scanner(source_filter="antigravity")
+    assert scanner.scan_once_strict(["antigravity"])["ok"]
+    with open_index() as conn:
+        assert affected | {sibling} <= ready(conn)
+        for sid in affected:
+            index.update_session(conn, sid, status="approved")
+        previous = {sid: index.get_session_detail(conn, sid) for sid in affected}
+        previous_blobs = {sid: Path(row["blob_path"]).read_bytes() for sid, row in previous.items()}
+    conflict()
+    assert scanner.scan_once_strict(["antigravity"])["ok"]
+    with open_index() as conn:
+        assert not (affected & ready(conn))
+        assert sibling in ready(conn)
+
+    full = write(root, "transcript_full.jsonl", safe_turn)
+    parse = daemon.parse_project_sessions
+    original_stat = Path.stat
+    original_summaries = parser._load_antigravity_summaries
+    visited = []
+    changed = False
+
+    def deny_stat(path, *args, **kwargs):
+        if changed and path == full:
+            raise PermissionError("synthetic late full stat denial")
+        return original_stat(path, *args, **kwargs)
+
+    def deny_metadata():
+        if changed:
+            raise PermissionError("synthetic late metadata denial")
+        return original_summaries()
+
+    def mutate_after_earlier_projects(project, *args, **kwargs):
+        nonlocal changed
+        if project.endswith("/zzzz"):
+            assert "/workspace/public" in visited
+            if late_failure == "conflicting_full":
+                conflict()
+                changed = True
+        rows = parse(project, *args, **kwargs)
+        visited.append(project)
+        if project.endswith("/zzzz") and late_failure != "conflicting_full":
+            changed = True
+        return rows
+
+    with monkeypatch.context() as fault:
+        fault.setattr(daemon, "parse_project_sessions", mutate_after_earlier_projects)
+        if late_failure == "stat_denied":
+            fault.setattr(Path, "stat", deny_stat)
+        elif late_failure == "metadata_unavailable":
+            fault.setattr(parser, "_load_antigravity_summaries", deny_metadata)
+        scanner.scan_once_strict(["antigravity"])
+    assert changed and visited[-1] == "/workspace/zzzz"
+    with open_index() as conn:
+        assert not (affected & ready(conn))
+        assert {row["session_id"] for row in index.antigravity_ownership_blockers(conn, affected)} == affected
+        assert (sibling in ready(conn)) == (late_failure != "metadata_unavailable")
+        with pytest.raises(index.RevisionConflictError):
+            index.create_share(conn, sorted(affected))
+        for sid in affected:
+            current = index.get_session_detail(conn, sid)
+            assert current["content_revision"] == previous[sid]["content_revision"]
+            assert current["review_status"] == previous[sid]["review_status"]
+            assert Path(current["blob_path"]).read_bytes() == previous_blobs[sid]
+
+    write(root, "transcript_full.jsonl", safe_turn)
+    assert scanner.scan_once_strict(["antigravity"])["ok"]
+    with open_index() as conn:
+        assert affected | {sibling} <= ready(conn)
+
+
+@pytest.fixture
+def mutable_antigravity_draft(index_setup, monkeypatch):
+    from clawjournal.workbench import daemon, index
+
+    _mock_trufflehog_clean(monkeypatch)
+    monkeypatch.setattr(daemon, "_HOSTED_SHARE_URL", "https://hosted.example.test/share")
+    monkeypatch.setattr(daemon, "_hosted_capabilities_cache", None)
+    monkeypatch.setattr(daemon, "load_config", lambda: _share_config())
+    monkeypatch.setattr(daemon, "_clear_stored_upload_token", lambda: None)
+    monkeypatch.setattr(daemon, "_ensure_self_hosted_upload_credentials", lambda: ("fixture@example.invalid", "fixture-token"))
+    conn = open_index()
+    sid = "synthetic-compact-draft"
+    row = {
+        "session_id": sid, "project": "antigravity:public", "source": "antigravity",
+        "project_memberships": ["antigravity:public"], "model": "antigravity-model",
+        "raw_source_path": "/workspace/.system_generated/logs/transcript.jsonl",
+        "_antigravity_compact_ownership_verified": True,
+        "start_time": "2026-01-01T00:00:00Z", "end_time": "2026-01-01T00:01:00Z",
+        "messages": [{"role": "user", "content": "Read a fictional fixture"},
+                     {"role": "assistant", "content": "Fictional compact answer"}],
+        "stats": {"user_messages": 1, "assistant_messages": 1},
+    }
+    index.upsert_sessions(conn, [row])
+    set_hold_state(conn, sid, "released", changed_by="user")
+    share_id = index.create_share(conn, [sid])  # legacy, no linked review snapshot
+    settings = {"custom_strings": [], "extra_usernames": [], "excluded_projects": [],
+        "blocked_domains": [], "allowlist_entries": [], "source_filter": "antigravity",
+        "ai_pii_review_enabled": False}
+    export_dir, manifest, error = daemon._prepare_share_export_for_upload(
+        conn, share_id, index.get_share(conn, share_id), settings, reuse_finalized=True,
+        ai_pii_review_enabled=False,
+    )
+    assert error is None and manifest["session_count"] == 1
+    assert index.get_session_detail(conn, sid)["_antigravity_compact_ownership_verified"] is True
+    try:
+        yield conn, sid, share_id, settings, export_dir
+    finally:
+        conn.close()
+
+
+def _widen_compact_draft_scope(conn, session_id):
+    conn.execute("UPDATE sessions SET project_memberships = ? WHERE session_id = ?",
+                 (json.dumps(["antigravity:public", "antigravity:private"]), session_id))
+    conn.commit()
+
+
+def test_antigravity_mutable_cache_rechecks_legacy_compact_ownership(mutable_antigravity_draft):
+    from clawjournal.workbench import daemon, index
+
+    conn, sid, share_id, settings, export_dir = mutable_antigravity_draft
+    original_bytes = (export_dir / "sessions.jsonl").read_bytes()
+    _widen_compact_draft_scope(conn, sid)
+    assert not index.get_session_detail(conn, sid).get("_antigravity_compact_ownership_verified")
+    _, _, error = daemon._prepare_share_export_for_upload(
+        conn, share_id, index.get_share(conn, share_id), settings, reuse_finalized=True,
+        ai_pii_review_enabled=False,
+    )
+    assert error and error["status"] == 409
+    assert error["block_reason"] == "antigravity-ownership-unverified"
+    assert (export_dir / "sessions.jsonl").read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize("route", ["legacy", "hosted"])
+def test_antigravity_manual_egress_rechecks_ownership_after_packaging(mutable_antigravity_draft, monkeypatch, route):
+    from clawjournal.workbench import daemon
+
+    conn, sid, share_id, settings, _ = mutable_antigravity_draft
+    original_build = daemon._build_multipart_body
+    def mutate_after_body(*args, **kwargs):
+        body = original_build(*args, **kwargs)
+        _widen_compact_draft_scope(conn, sid)
+        return body
+    monkeypatch.setattr(daemon, "_build_multipart_body", mutate_after_body)
+    sent = []
+    base_open = _mock_urlopen_factory()
+    def capture(req, **kwargs):
+        if req.full_url.endswith("/upload") or req.full_url.endswith("/api/submissions"):
+            sent.append(req.method)
+            response = MagicMock()
+            response.__enter__.return_value.read.return_value = b'{"receipt_id":"fictional-receipt"}'
+            return response
+        return base_open(req, **kwargs)
+    monkeypatch.setattr(daemon.urllib.request, "urlopen", capture)
+    if route == "legacy":
+        result = daemon.upload_share_to_self_hosted_ingest(conn, share_id, source_filter="antigravity")
+    else:
+        result = daemon.submit_share_to_hosted(conn, share_id,
+            accept_terms=True, ownership_certification=True, consent_version="consent-v1",
+            retention_policy_version="retention-v1", settings=settings, ai_pii_review_enabled=False)
+    assert result.get("status") == 409
+    assert result.get("block_reason") == "antigravity-ownership-unverified"
+    assert not sent
+
+
+@pytest.mark.parametrize("remove_scope_binding", [True, False])
+def test_antigravity_mutable_cache_checks_scope_binding(mutable_antigravity_draft, monkeypatch, remove_scope_binding):
+    from clawjournal.workbench import daemon, index
+
+    conn, sid, share_id, settings, export_dir = mutable_antigravity_draft
+    manifest_path = export_dir / "manifest.json"
+    if remove_scope_binding:
+        manifest = json.loads(manifest_path.read_text())
+        manifest.pop("antigravity_ownership_scope_digests", None)
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    original_export = daemon.export_share_to_disk
+    rebuilds = []
+    def record_export(*args, **kwargs):
+        rebuilds.append(True)
+        return original_export(*args, **kwargs)
+    monkeypatch.setattr(daemon, "export_share_to_disk", record_export)
+    _, manifest, error = daemon._prepare_share_export_for_upload(
+        conn, share_id, index.get_share(conn, share_id), settings, reuse_finalized=True,
+        ai_pii_review_enabled=False,
+    )
+    assert error is None
+    assert bool(rebuilds) == remove_scope_binding
+    assert set(manifest["antigravity_ownership_scope_digests"]) == {sid}
+    transport = json.loads(daemon._transport_manifest_bytes(manifest_path))
+    assert "antigravity_ownership_scope_digests" not in transport
+
+
+def test_antigravity_hosted_lineage_rechecks_ownership_after_capabilities(mutable_antigravity_draft, monkeypatch):
+    from clawjournal.workbench import daemon
+
+    conn, sid, share_id, settings, _ = mutable_antigravity_draft
+    def capabilities_then_mutate():
+        _widen_compact_draft_scope(conn, sid)
+        return {"submissions_open": True, "manual_lineage_preflight_url": "/api/manual-lineage-preflight"}
+    monkeypatch.setattr(daemon, "_fetch_hosted_share_capabilities", capabilities_then_mutate)
+    monkeypatch.setattr(daemon, "_ensure_hosted_upload_token", lambda: ("fixture@example.invalid", "fixture-token"))
+    sent = []
+    def capture(*args, **kwargs):
+        sent.append(True)
+        raise RuntimeError("unexpected synthetic metadata egress")
+    monkeypatch.setattr(daemon, "_json_request", capture)
+    result = daemon.submit_share_to_hosted(conn, share_id,
+        accept_terms=True, ownership_certification=True, consent_version="consent-v1",
+        retention_policy_version="retention-v1", settings=settings, ai_pii_review_enabled=False)
+    assert result.get("status") == 409
+    assert result.get("block_reason") == "antigravity-ownership-unverified"
+    assert not sent
+
+
+@pytest.mark.parametrize("reuse", [True, False])
+def test_antigravity_proven_draft_drift_requires_review(mutable_antigravity_draft, reuse):
+    from clawjournal.workbench import daemon, index
+
+    conn, sid, share_id, settings, directory = mutable_antigravity_draft
+    manifest = (directory / "manifest.json").read_bytes()
+    previous = index.get_session_detail(conn, sid)
+    row = index._read_blob_for_revision(sid, previous["blob_path"])
+    row["project_memberships"].append("antigravity:additional")
+    index.upsert_sessions(conn, [row])
+    assert index.get_session_detail(conn, sid)["content_revision"] == previous["content_revision"]
+    assert not index.antigravity_ownership_blockers(conn, [sid])
+    _, _, error = daemon._prepare_share_export_for_upload(
+        conn, share_id, index.get_share(conn, share_id), settings, reuse_finalized=reuse,
+    )
+    assert error["status"] == 409
+    assert error["block_reason"] == "antigravity-ownership-unverified"
+    assert (directory / "manifest.json").read_bytes() == manifest
+
+
+def test_antigravity_mutable_cache_requires_live_linked_review(mutable_antigravity_draft):
+    from clawjournal.workbench import daemon, index, review_snapshots
+
+    conn, sid, _, settings, _ = mutable_antigravity_draft
+    saved = review_snapshots.save_review_snapshot(conn, index.get_session_detail(conn, sid))
+    draft = index.create_share(conn, [sid], review_snapshot_ids={sid: saved})
+
+    def package():
+        return daemon._prepare_share_export_for_upload(
+            conn, draft, index.get_share(conn, draft), settings, reuse_finalized=True,
+        )
+
+    directory, _, error = package()
+    assert error is None
+    previous = (directory / "manifest.json").read_bytes()
+    review_snapshots.clear_review_cache(conn, include_linked=True)
+    _, _, error = package()
+    assert error["status"] == 409 and error["block_reason"] == "revision_conflict"
+    assert (directory / "manifest.json").read_bytes() == previous
+
+
+@pytest.mark.parametrize("handler", ["_handle_get_share", "_handle_preview_share"])
+def test_antigravity_stale_draft_not_previewed(mutable_antigravity_draft, monkeypatch, handler):
+    from clawjournal.workbench import daemon, index
+
+    conn, sid, share_id, _, _ = mutable_antigravity_draft
+    index.mark_antigravity_ownership_unresolved(conn, {sid})
+    response = MagicMock()
+    monkeypatch.setattr(daemon, "_json_response", response)
+    monkeypatch.setattr(daemon, "_finalized_share_zip", lambda *_: pytest.fail("ZIP reused"))
+    getattr(daemon.WorkbenchHandler, handler)(object(), share_id)
+    response.assert_called_once()
+    assert response.call_args.args[2] == 409
+    assert response.call_args.args[1]["block_reason"] == "antigravity-ownership-unverified"
+
+
+@pytest.mark.parametrize("change", ["excluded", "held", "new_scope_without_lineage"])
+def test_antigravity_capability_race_stops_before_metadata_or_zip(
+    mutable_antigravity_draft, monkeypatch, change,
+):
+    from clawjournal.workbench import daemon, index
+
+    conn, sid, share_id, settings, _ = mutable_antigravity_draft
+
+    def capabilities():
+        if change == "excluded":
+            monkeypatch.setattr(daemon, "load_config", lambda: _share_config(excluded_projects=["antigravity:public"]))
+        elif change == "held":
+            index.set_hold_state(conn, sid, "pending_review", changed_by="user")
+        else:
+            original = index.get_session_detail(conn, sid)
+            row = index._read_blob_for_revision(sid, original["blob_path"])
+            row["project_memberships"].append("antigravity:additional")
+            index.upsert_sessions(conn, [row])
+            return {"submissions_open": True}
+        return {"submissions_open": True, "manual_lineage_preflight_url": "/api/manual-lineage-preflight"}
+
+    monkeypatch.setattr(daemon, "_fetch_hosted_share_capabilities", capabilities)
+    monkeypatch.setattr(daemon, "_ensure_hosted_upload_token", lambda: ("user@example.invalid", "fake"))
+    monkeypatch.setattr(daemon, "_json_request", lambda *a, **kw: pytest.fail("unexpected metadata"))
+    monkeypatch.setattr(daemon.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("unexpected upload"))
+    result = daemon.submit_share_to_hosted(
+        conn, share_id, accept_terms=True, ownership_certification=True,
+        consent_version="consent-v1", retention_policy_version="retention-v1",
+        settings=settings, ai_pii_review_enabled=False,
+    )
+    assert result["status"] == 409

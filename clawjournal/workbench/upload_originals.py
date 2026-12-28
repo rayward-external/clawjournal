@@ -21,6 +21,9 @@ def prepare(conn, share_id, settings):
     selected = [row for row in share.get("sessions", [])
                 if not index.session_matches_excluded_projects(row, settings.get("excluded_projects"))]
     ids = [row["session_id"] for row in selected]
+    if ids and (index.antigravity_ownership_blockers(conn, ids)
+                or index.antigravity_draft_scope_blockers(conn, share, ids)):
+        raise ValueError("The original conversations' ownership is unresolved. Review this share again.")
     if (not ids or index.release_gate_blockers(conn, ids)
             or index.source_scope_blockers(conn, ids, settings.get("source_filter"))
             or index.share_revision_blockers(conn, share_id)):
@@ -48,7 +51,10 @@ def checked_bytes(conn, share_id, settings, *, approved_digest, redacted, curren
     refuses the warn-only findings the share gate deliberately lets through.
     """
     from ..redaction.conversation_pairs import _scan_original
+    from . import index
     document = prepare(conn, share_id, settings)
+    ids = [row["session_id"] for row in document["sessions"]]
+    ownership_scope = index.antigravity_ownership_scope_digests(conn, ids)
     if not approved_digest or digest(document) != approved_digest:
         raise ValueError("Originals changed or were not reviewed. Inspect and approve them again.")
     by_id = {row["session_id"]: row for row in redacted}
@@ -67,6 +73,7 @@ def checked_bytes(conn, share_id, settings, *, approved_digest, redacted, curren
     for original in document["sessions"]:
         _scan_original(original)
     latest_settings = current_settings() if current_settings else settings
-    if digest(prepare(conn, share_id, latest_settings)) != approved_digest:
+    if (digest(prepare(conn, share_id, latest_settings)) != approved_digest
+            or index.antigravity_ownership_scope_digests(conn, ids) != ownership_scope):
         raise ValueError("Originals changed while scanning. Review this share again.")
     return canonical(document).encode()
