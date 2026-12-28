@@ -95,3 +95,78 @@ def test_changed_config_during_scanning_blocks_original_export(conn, monkeypatch
         originals.checked_bytes(conn, share_id, SETTINGS, approved_digest=originals.digest(document),
             redacted=[{"session_id": "test-trace", "messages": [], "revision_hash": index.compute_content_revision(trace())}],
             current_settings=lambda: {**SETTINGS, **changed})
+
+
+def _legacy_antigravity_original_selection(conn):
+    selected_trace = {
+        **trace(), "source": "antigravity", "project": "antigravity:public",
+        "raw_source_path": "/synthetic/child/transcript.jsonl",
+        "project_memberships": ["antigravity:public", "antigravity:allowed"],
+        "parent_session_id": "allowed-parent",
+        "_antigravity_compact_ownership_verified": True,
+    }
+    index.upsert_sessions(conn, [selected_trace])
+    index.set_hold_state(conn, "test-trace", "released", changed_by="test")
+    assert index.get_session_detail(conn, "test-trace")["_antigravity_compact_ownership_verified"]
+    share_id = index.create_share(conn, ["test-trace"])
+    settings = {**SETTINGS, "source_filter": ["antigravity"], "excluded_projects": []}
+    return selected_trace, share_id, settings
+
+
+def _invalidate_antigravity_original_scope(conn, selected_trace):
+    before = index.get_session_detail(conn, "test-trace")
+    deferred = set()
+    index.upsert_sessions(conn, [{
+        **selected_trace,
+        "project_memberships": ["antigravity:public", "antigravity:private"],
+        "parent_session_id": "private-parent",
+    }], deferred_session_ids=deferred)
+    after = index.get_session_detail(conn, "test-trace")
+    assert deferred == {"test-trace"}
+    assert before["content_revision"] == after["content_revision"]
+    assert not after.get("_antigravity_compact_ownership_verified")
+
+
+def test_original_legacy_antigravity_selection_rechecks_current_compact_ownership(conn):
+    selected_trace, share_id, settings = _legacy_antigravity_original_selection(conn)
+    assert originals.prepare(conn, share_id, settings)["sessions"][0]["messages"] == selected_trace["messages"]
+    _invalidate_antigravity_original_scope(conn, selected_trace)
+    with pytest.raises(ValueError, match="ownership|blocked"):
+        originals.prepare(conn, share_id, settings)
+
+
+def test_original_antigravity_scope_change_during_scan_blocks_bytes(conn, monkeypatch):
+    selected_trace, share_id, settings = _legacy_antigravity_original_selection(conn)
+    document = originals.prepare(conn, share_id, settings)
+    monkeypatch.setattr(conversation_pairs, "_scan_original",
+                        lambda *_: _invalidate_antigravity_original_scope(conn, selected_trace))
+    final = {"session_id": "test-trace", "messages": selected_trace["messages"],
+             "revision_hash": index.compute_content_revision(selected_trace)}
+    with pytest.raises(ValueError, match="ownership|blocked|changed"):
+        originals.checked_bytes(conn, share_id, settings,
+                                approved_digest=originals.digest(document), redacted=[final])
+
+
+def test_original_antigravity_verified_scope_change_during_scan_requires_review(conn, monkeypatch):
+    detail = {
+        **trace(), "source": "antigravity", "project": "antigravity:public",
+        "raw_source_path": "/synthetic/public/transcript_full.jsonl",
+        "project_memberships": ["antigravity:public"],
+    }
+    index.upsert_sessions(conn, [detail])
+    index.set_hold_state(conn, "test-trace", "released", changed_by="test")
+    share_id = index.create_share(conn, ["test-trace"])
+    settings = {**SETTINGS, "source_filter": ["antigravity"], "excluded_projects": []}
+    document = originals.prepare(conn, share_id, settings)
+
+    def change_scope(_original):
+        index.upsert_sessions(conn, [{**detail, "project_memberships": [
+            "antigravity:public", "antigravity:another-workspace",
+        ]}])
+
+    monkeypatch.setattr(conversation_pairs, "_scan_original", change_scope)
+    final = {"session_id": "test-trace", "messages": detail["messages"],
+             "revision_hash": index.compute_content_revision(detail)}
+    with pytest.raises(ValueError, match="changed"):
+        originals.checked_bytes(conn, share_id, settings,
+                                approved_digest=originals.digest(document), redacted=[final])

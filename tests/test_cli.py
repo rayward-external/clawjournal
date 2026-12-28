@@ -1421,6 +1421,8 @@ class TestBundleExport:
             records = [json.loads(line) for line in payload.splitlines()]
             transport = json.loads(archive.read("manifest.json"))
             assert "export_path" not in transport
+            assert "antigravity_ownership_scope_digests" not in transport
+            assert set(manifest["antigravity_ownership_scope_digests"]) == {CONVERSATION}
             digest = f"sha256:{hashlib.sha256(payload).hexdigest()}"
             for name in ("trufflehog.json", "trufflehog.post-pii.json",
                          "secret-scan.json", "secret-scan.post-pii.json"):
@@ -1462,6 +1464,7 @@ class TestBundleExport:
         session = {
             "session_id": "private-model-fixture", "source": "antigravity",
             "project": "public-fixture", "model": model,
+            "project_memberships": ["antigravity:public-fixture"],
             "messages": [{"role": "user", "content": "Synthetic prompt"}, response],
             "stats": {"user_messages": 1, "assistant_messages": 1},
         }
@@ -1564,6 +1567,7 @@ class TestBundleExport:
         sid = "late-private-model"
         session = {
             "session_id": sid, "source": "antigravity", "project": "public-fixture",
+            "project_memberships": ["antigravity:public-fixture"],
             "model": model,
             "messages": [{"role": "user", "content": "Synthetic prompt"},
                          {"role": "assistant", "content": "Synthetic answer",
@@ -1617,6 +1621,43 @@ class TestBundleExport:
                 assert manifest["block_reason"] == "antigravity-model-redaction"
                 assert manifest["sessions"][0]["model"] == "antigravity-unknown"
                 assert not (export_dir / "finalized-share.zip").exists()
+
+    def test_antigravity_cli_share_rechecks_scope_before_writing_zip(self, bundle_index, monkeypatch):
+        from contextlib import closing
+        from clawjournal.cli import _run_bundle_export
+        from clawjournal.workbench import daemon, index
+
+        trace = {
+            "session_id": "scope-fixture", "source": "antigravity",
+            "project": "antigravity:public", "project_memberships": ["antigravity:public"],
+            "raw_source_path": "/synthetic/public/transcript_full.jsonl",
+            "messages": [{"role": "user", "content": "Synthetic ownership canary"}],
+            "stats": {"user_messages": 1},
+        }
+        config = {"source": "antigravity", "projects_confirmed": True,
+                  "ai_pii_review_enabled": False}
+        monkeypatch.setattr("clawjournal.cli.load_config", lambda: config)
+        monkeypatch.setattr(daemon, "CONFIG_DIR", bundle_index / "clawjournal_config")
+        with closing(index.open_index()) as conn:
+            index.upsert_sessions(conn, [trace])
+            share_id = index.create_share(conn, [trace["session_id"]], source_filter="antigravity")
+        output = bundle_index / "scope-fixture.zip"
+        real_finalize = daemon.finalize_share_export_for_upload
+
+        def finalize_then_change_scope(*args, **kwargs):
+            error, manifest = real_finalize(*args, **kwargs)
+            assert error is None
+            index.upsert_sessions(kwargs["conn"], [{**trace, "project_memberships": [
+                "antigravity:public", "antigravity:private",
+            ]}])
+            return error, manifest
+
+        monkeypatch.setattr(daemon, "finalize_share_export_for_upload", finalize_then_change_scope)
+        args = MagicMock(share_id=share_id, output=str(output), json=True, zip=True,
+                         ai_pii_review=False, training_format=False)
+        with pytest.raises(SystemExit):
+            _run_bundle_export(args)
+        assert not output.exists()
 
     def test_export_ai_pii_review_without_zip_warns(self, bundle_index, capsys, monkeypatch):
         """--ai-pii-review is a no-op without --zip; the CLI must say so rather

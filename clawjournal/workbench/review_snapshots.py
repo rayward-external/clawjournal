@@ -228,7 +228,10 @@ def save_review_snapshot(conn: sqlite3.Connection, detail: dict[str, Any], *,
 def load_review_snapshot(
     conn: sqlite3.Connection, snapshot_id: str, session_id: str,
 ) -> dict[str, Any]:
-    from .index import antigravity_project_memberships, compute_content_revision
+    from .index import (
+        _antigravity_log_directory, antigravity_ownership_blockers, antigravity_project_memberships,
+        compute_content_revision,
+    )
 
     row = conn.execute(
         "SELECT * FROM share_review_snapshots WHERE snapshot_id = ? AND session_id = ?",
@@ -252,11 +255,18 @@ def load_review_snapshot(
         raise ReviewSnapshotError("The reviewed trace is no longer active. Refresh its preview.")
     if any(current[key] != detail.get(key) for key in ("source", "project", "logical_session_id")):
         raise ReviewSnapshotError("The reviewed trace's source or project changed. Refresh its preview.")
-    if current["source"] == "antigravity" and (
-        antigravity_project_memberships(current["project_memberships"])
-        != antigravity_project_memberships(detail.get("project_memberships"))
-    ):
-        raise ReviewSnapshotError("The reviewed trace's workspaces changed. Refresh its preview.")
+    if current["source"] == "antigravity":
+        if (
+            antigravity_project_memberships(current["project_memberships"])
+            != antigravity_project_memberships(detail.get("project_memberships"))
+        ):
+            raise ReviewSnapshotError("The reviewed trace's workspaces changed. Refresh its preview.")
+        if _antigravity_log_directory(dict(current)) != _antigravity_log_directory(detail):
+            raise ReviewSnapshotError("The reviewed trace's source directory changed. Refresh its preview.")
+        if current["parent_session_id"] != detail.get("parent_session_id"):
+            raise ReviewSnapshotError("The reviewed trace's parent changed. Refresh its preview.")
+        if antigravity_ownership_blockers(conn, [session_id]):
+            raise ReviewSnapshotError("The reviewed trace's ownership is unresolved. Refresh its preview.")
     if current["review_status"] == "blocked":
         raise ReviewSnapshotError("The reviewed trace is now blocked from sharing.")
     return detail

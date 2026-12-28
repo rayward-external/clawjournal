@@ -83,6 +83,11 @@ from .frontend_snapshot import DEFAULT_FRONTEND_DIST, FrontendSnapshot
 from .index import (
     add_policy,
     already_shared_revision_blockers,
+    antigravity_draft_scope_blockers,
+    antigravity_ownership_blockers,
+    antigravity_ownership_scope_digests,
+    mark_antigravity_ownership_unresolved,
+    resolve_antigravity_ownership,
     apply_share_redactions,
     bulk_update_logical_review_status,
     create_share,
@@ -142,6 +147,7 @@ from . import scoring_queue
 from ..parsing.parser import (
     AIDER_SOURCE,
     ANTIGRAVITY_SOURCE,
+    AntigravityScanOutcome,
     CLAUDE_SOURCE,
     CLAUDE_SCIENCE_SOURCE,
     CODEX_SOURCE,
@@ -1161,7 +1167,25 @@ class Scanner:
         discovered_sources: set[str] = set()
         failures: list[dict[str, str]] = []
         strict_raw_fingerprints: dict[str, list[Any]] = {}
+        antigravity_outcome = (
+            AntigravityScanOutcome()
+            if self.source_filter in (None, ANTIGRAVITY_SOURCE)
+            and (required_sources is None or ANTIGRAVITY_SOURCE in required_sources)
+            else None
+        )
+        revalidated_session_ids: set[str] = set()
         conn = open_index()
+
+        def publish_unresolved_ownership() -> None:
+            if antigravity_outcome is not None and (
+                antigravity_outcome.unresolved_ids or antigravity_outcome.parents
+                or antigravity_outcome.source_unavailable
+            ):
+                mark_antigravity_ownership_unresolved(
+                    conn, antigravity_outcome.unresolved_ids,
+                    parents=antigravity_outcome.parents,
+                    source_unavailable=antigravity_outcome.source_unavailable,
+                )
         try:
             config = load_config()
             # Ingest stores raw content; anonymization happens at egress
@@ -1187,8 +1211,13 @@ class Scanner:
                 )
 
             try:
-                projects = discover_projects(source_filter=self.source_filter)
+                discovery_options = {"source_filter": self.source_filter}
+                if antigravity_outcome is not None:
+                    discovery_options["antigravity_outcome"] = antigravity_outcome
+                projects = discover_projects(**discovery_options)
             except Exception:
+                if antigravity_outcome is not None:
+                    antigravity_outcome.source_unavailable = True
                 if strict:
                     _log_strict_scan_failure(
                         source="*", stage="discovery", code="discovery_failed"
@@ -1199,6 +1228,9 @@ class Scanner:
                 failures.append(
                     {"source": "*", "stage": "discovery", "code": "discovery_failed"}
                 )
+            # Publish before the first project parse, even if discovery returned
+            # no projects. Prior indexed rows must lose eligibility immediately.
+            publish_unresolved_ownership()
 
             relevant_projects = []
             for project in projects:
@@ -1224,6 +1256,9 @@ class Scanner:
                         progress = None
 
                 try:
+                    parse_options = {}
+                    if source == ANTIGRAVITY_SOURCE and antigravity_outcome is not None:
+                        parse_options["antigravity_outcome"] = antigravity_outcome
                     sessions = parse_project_sessions(
                         project["dir_name"],
                         anonymizer=anonymizer,
@@ -1231,6 +1266,7 @@ class Scanner:
                         source=source,
                         locator=project.get("locator"),
                         strict_jsonl=strict,
+                        **parse_options,
                     )
                     if sessions and strict:
                         for session in sessions:
@@ -1254,6 +1290,9 @@ class Scanner:
                                     snapshot
                                 )
                 except Exception:
+                    if source == ANTIGRAVITY_SOURCE and antigravity_outcome is not None:
+                        antigravity_outcome.source_unavailable = True
+                        publish_unresolved_ownership()
                     if strict:
                         _log_strict_scan_failure(
                             source=source, stage="parse", code="parse_failed"
@@ -1266,15 +1305,19 @@ class Scanner:
                         {"source": source, "stage": "parse", "code": "parse_failed"}
                     )
                     continue
+                if source == ANTIGRAVITY_SOURCE:
+                    publish_unresolved_ownership()
                 if not sessions:
                     continue
                 deferred_session_ids: set[str] = set()
                 try:
                     upsert_stats: dict[str, int] = {}
-                    if source == "antigravity":
+                    if source == ANTIGRAVITY_SOURCE and antigravity_outcome is not None:
                         new_count = upsert_sessions(
                             conn, sessions, stats=upsert_stats,
                             deferred_session_ids=deferred_session_ids,
+                            ownership_verified_ids=antigravity_outcome.verified_ids,
+                            revalidated_session_ids=revalidated_session_ids,
                         )
                     else:
                         new_count = upsert_sessions(conn, sessions, stats=upsert_stats)
@@ -1290,6 +1333,11 @@ class Scanner:
                         self.last_unchanged_by_source.get(source, 0) + unchanged_count
                     )
                 except Exception as store_error:
+                    if source == ANTIGRAVITY_SOURCE and antigravity_outcome is not None:
+                        antigravity_outcome.mark_unresolved(
+                            session["session_id"] for session in sessions if session.get("session_id")
+                        )
+                        publish_unresolved_ownership()
                     # Not a parse problem: the sessions parsed cleanly and the
                     # index write failed. A lock timeout gets its own code so
                     # contention is diagnosable as contention — but only a
@@ -1350,6 +1398,9 @@ class Scanner:
                             }
                         )
 
+            # Ownership revalidation is only final after a complete scan of
+            # this source. A partially failed scan must leave old restrictions
+            # in place even for rows accepted before the failure.
             try:
                 self.last_linked_count = link_subagent_hierarchy(conn)
             except Exception:
@@ -1363,6 +1414,19 @@ class Scanner:
                 failures.append(
                     {"source": "*", "stage": "link", "code": "link_failed"}
                 )
+
+            if antigravity_outcome is not None:
+                # An unrelated later project may have been processed after these
+                # earlier traces were verified. Recheck their native ownership
+                # before lifting restrictions, and publish any newly found risk.
+                antigravity_outcome.recheck_verified_ownership()
+                publish_unresolved_ownership()
+                if (not antigravity_outcome.source_unavailable
+                        and not any(failure["source"] in {"*", ANTIGRAVITY_SOURCE} for failure in failures)):
+                    resolve_antigravity_ownership(
+                        conn, revalidated_session_ids & antigravity_outcome.verified_ids,
+                        unresolved_session_ids=antigravity_outcome.unresolved_ids,
+                    )
 
             required = sorted(required_sources or ())
             missing_sources = sorted(set(required) - discovered_sources)
@@ -2324,6 +2388,8 @@ def _synchronize_manual_share_lineage(
     capabilities: dict[str, Any],
     excluded_projects: list[str] | None = None,
     included_session_ids: set[str] | None = None,
+    ownership_scope_digests: Any = None,
+    require_scope_digest: bool = False,
 ) -> dict[str, Any]:
     preflight_url = _manual_lineage_preflight_url(capabilities)
     if preflight_url is None:
@@ -2333,11 +2399,38 @@ def _synchronize_manual_share_lineage(
             "accepted_predecessors": None,
         }
 
+    current_share = get_share(conn, share_id)
+    if current_share is None:
+        return {"error": "Share not found", "status": 404}
     claims = _manual_share_lineage_claims(
-        share,
+        current_share,
         excluded_projects=excluded_projects,
         included_session_ids=included_session_ids,
     )
+    claim_ids = {claim["session_id"] for claim in claims}
+    ownership_error = _antigravity_ownership_error(antigravity_ownership_blockers(
+        conn, claim_ids, scope_digests=ownership_scope_digests,
+        require_scope_digest=require_scope_digest,
+    ))
+    if ownership_error:
+        return ownership_error
+    antigravity_ids = {
+        session["session_id"] for session in current_share.get("sessions", [])
+        if session.get("source") == ANTIGRAVITY_SOURCE and session["session_id"] in claim_ids
+    }
+    if antigravity_ids:
+        # Policies and holds may change during capability discovery.
+        effective = get_effective_share_settings(conn, load_config())
+        if any(
+            row["session_id"] in antigravity_ids
+            and session_matches_excluded_projects(row, effective.get("excluded_projects"))
+            for row in current_share["sessions"]
+        ) or release_gate_blockers(conn, sorted(antigravity_ids)):
+            return {"error": "Sharing eligibility changed before lineage verification.", "status": 409}
+        stale = share_revision_blockers(conn, share_id, session_ids=antigravity_ids)
+        if stale:
+            return {"error": "Trace revisions changed after review.", "block_reason": "revision_conflict",
+                    "blocked_sessions": stale, "status": 409}
     try:
         response = _json_request(
             preflight_url,
@@ -2809,6 +2902,7 @@ def _transport_manifest_bytes(manifest_file: Path) -> bytes:
     transport_manifest.pop("export_path", None)
     transport_manifest.pop("antigravity_model_privacy_version", None)
     transport_manifest.pop("antigravity_ownership_verified", None)
+    transport_manifest.pop("antigravity_ownership_scope_digests", None)
     return (
         json.dumps(transport_manifest, indent=2, default=str) + "\n"
     ).encode("utf-8")
@@ -3643,6 +3737,51 @@ def _load_finalized_share_export(
     return export_dir, manifest
 
 
+def _completed_share(share: dict[str, Any]) -> bool:
+    return bool(
+        share.get("shared_at")
+        or share.get("hosted_receipt_id")
+        or share.get("submission_state") == "accepted"
+    )
+
+
+def _antigravity_ownership_error(blockers: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not blockers:
+        return None
+    return {
+        "error": "Antigravity trace ownership or workspace scope could not be confirmed. Rescan and review the trace before sharing.",
+        "block_reason": "antigravity-ownership-unverified",
+        "blocked_sessions": blockers,
+        "status": 409,
+    }
+
+
+def _packaged_antigravity_ownership_error(
+    conn: sqlite3.Connection, manifest: dict[str, Any],
+) -> dict[str, Any] | None:
+    ids = [item["session_id"] for item in manifest.get("sessions", [])]
+    scopes = manifest.get("antigravity_ownership_scope_digests")
+    error = _antigravity_ownership_error(antigravity_ownership_blockers(
+        conn, ids, scope_digests=scopes, require_scope_digest=True,
+    ))
+    if error or not scopes:
+        return error
+    share_id = manifest.get("share_id") or manifest.get("bundle_id")
+    included = set(ids).intersection(scopes)
+    selected = get_share(conn, share_id) if share_id else None
+    if not selected or not included.issubset({s["session_id"] for s in selected["sessions"]}):
+        return {"error": "The packaged selection is no longer available.", "status": 409}
+    if not _completed_share(selected):
+        blockers = antigravity_draft_scope_blockers(conn, selected, included)
+        if blockers:
+            return _antigravity_ownership_error(blockers)
+        stale = share_revision_blockers(conn, share_id, session_ids=included)
+        if stale:
+            return {"error": "The saved review is no longer valid.", "status": 409,
+                    "block_reason": "revision_conflict", "blocked_sessions": stale}
+    return None
+
+
 def _prepare_share_export_for_upload(
     conn: sqlite3.Connection,
     share_id: str,
@@ -3674,11 +3813,15 @@ def _prepare_share_export_for_upload(
             "error": "Resolve the pending recurring submission before packaging this share.",
             "status": 409,
         }
-    completed = bool(
-        current_share.get("shared_at")
-        or current_share.get("hosted_receipt_id")
-        or current_share.get("submission_state") == "accepted"
-    )
+    completed = _completed_share(current_share)
+    if not completed:
+        included = [
+            row["session_id"] for row in current_share["sessions"]
+            if not session_matches_excluded_projects(row, settings.get("excluded_projects"))
+        ]
+        blockers = antigravity_draft_scope_blockers(conn, current_share, included)
+        if blockers:
+            return None, {}, _antigravity_ownership_error(blockers)
     session_ids = [s["session_id"] for s in share.get("sessions") or []]
     source_blockers = source_scope_blockers(conn, session_ids, settings.get("source_filter"))
     if source_blockers:
@@ -3736,8 +3879,20 @@ def _prepare_share_export_for_upload(
         )
         if cached is not None:
             export_dir, manifest = cached
-            _record_elapsed_ms(timings_ms, "prepare_total", prepare_started)
-            return export_dir, manifest, None
+            if completed:
+                _record_elapsed_ms(timings_ms, "prepare_total", prepare_started)
+                return export_dir, manifest, None
+            ids = [item["session_id"] for item in manifest.get("sessions", [])]
+            ownership_error = _antigravity_ownership_error(antigravity_ownership_blockers(conn, ids))
+            if ownership_error:
+                return export_dir, manifest, ownership_error
+            binding_error = _packaged_antigravity_ownership_error(conn, manifest)
+            if not binding_error:
+                _record_elapsed_ms(timings_ms, "prepare_total", prepare_started)
+                return export_dir, manifest, None
+            if "antigravity_ownership_scope_digests" in manifest:
+                return None, {}, binding_error
+            # A legacy artifact with no binding needs a fresh gated export.
 
     if completed:
         return None, {}, {
@@ -3786,11 +3941,11 @@ def _prepare_share_export_for_upload(
     if export_dir is None:
         _record_elapsed_ms(timings_ms, "prepare_total", prepare_started)
         return None, manifest, {"error": "Failed to prepare upload zip", "status": 500}
-    if manifest.get("block_reason") == "revision_conflict":
+    if manifest.get("block_reason") in {"revision_conflict", "antigravity-ownership-unverified"}:
         _record_elapsed_ms(timings_ms, "prepare_total", prepare_started)
         return export_dir, manifest, {
             "error": manifest.get("block_message") or "Trace revisions changed after review.",
-            "block_reason": "revision_conflict",
+            "block_reason": manifest["block_reason"],
             "blocked_sessions": manifest.get("blocked_sessions", []),
             "status": 409,
         }
@@ -3815,6 +3970,9 @@ def _prepare_share_export_for_upload(
         _record_elapsed_ms(timings_ms, "prepare_total", prepare_started)
         return export_dir, manifest, error
     _record_elapsed_ms(timings_ms, "prepare_total", prepare_started)
+    ownership_error = _packaged_antigravity_ownership_error(conn, manifest)
+    if ownership_error:
+        return export_dir, manifest, ownership_error
     return export_dir, manifest, None
 
 
@@ -3827,6 +3985,7 @@ def _final_manual_share_egress_gate(
     accepted_predecessors: dict[str, str | None] | None = None,
     packaged_session_ids: list[str] | None = None,
     excluded_projects: list[str] | None = None,
+    ownership_scope_digests: Any = None,
 ) -> dict[str, Any] | None:
     """Re-check mutable share gates immediately before manual upload egress."""
     share = get_share(conn, share_id)
@@ -3846,6 +4005,14 @@ def _final_manual_share_egress_gate(
             )
             if any(session_matches_excluded_projects(dict(row), exclusions) for row in rows):
                 return {"error": "A packaged session belongs to an excluded project.", "status": 409}
+
+    ownership_error = _antigravity_ownership_error(antigravity_ownership_blockers(
+        conn, packaged_session_ids if packaged_session_ids is not None else session_ids,
+        scope_digests=ownership_scope_digests,
+        require_scope_digest=packaged_session_ids is not None,
+    ))
+    if ownership_error:
+        return ownership_error
 
     release_blockers = release_gate_blockers(conn, session_ids)
     if release_blockers:
@@ -4056,6 +4223,7 @@ def upload_share_to_self_hosted_ingest(
         conn, share_id, session_ids, source_filter,
         packaged_session_ids=[item["session_id"] for item in manifest["sessions"]],
         excluded_projects=excluded_projects,
+        ownership_scope_digests=manifest.get("antigravity_ownership_scope_digests"),
     )
     if final_gate_error:
         return final_gate_error
@@ -4255,7 +4423,9 @@ def submit_share_to_hosted(
     from .index import _antigravity_compact_source
     from .review_snapshots import ReviewSnapshotError, load_share_snapshot
 
-    ownership_blockers = []
+    ownership_blockers = antigravity_ownership_blockers(conn, session_ids)
+    if ownership_blockers:
+        return _antigravity_ownership_error(ownership_blockers)
     for session in share["sessions"]:
         session_id = session["session_id"]
         if session.get("source") != "antigravity" or session_id not in session_ids:
@@ -4272,12 +4442,12 @@ def submit_share_to_hosted(
         ):
             ownership_blockers.append({"session_id": session_id, "reason": "antigravity-ownership-unverified"})
     if ownership_blockers:
-        return {
-            "error": "Compact trace ownership could not be independently confirmed. Rescan and review the trace before sharing.",
-            "block_reason": "antigravity-ownership-unverified",
-            "blocked_sessions": ownership_blockers,
-            "status": 409,
-        }
+        return _antigravity_ownership_error(ownership_blockers)
+    # Bind the selected scope before any capability or lineage network call.
+    selected_ownership_digests = antigravity_ownership_scope_digests(conn, session_ids)
+    prior_conflicts = antigravity_draft_scope_blockers(conn, share, session_ids)
+    if prior_conflicts:
+        return _antigravity_ownership_error(prior_conflicts)
     predecessor_blockers = share_predecessor_blockers(
         conn,
         share_id,
@@ -4327,6 +4497,8 @@ def submit_share_to_hosted(
                 capabilities=capabilities,
                 excluded_projects=settings.get("excluded_projects"),
                 included_session_ids=set(session_ids),
+                ownership_scope_digests=selected_ownership_digests,
+                require_scope_digest=True,
             )
         except urllib.error.HTTPError as exc:
             return _hosted_http_error_result(exc)
@@ -4350,6 +4522,12 @@ def submit_share_to_hosted(
             share = refreshed_share
             session_ids = [s["session_id"] for s in share.get("sessions") or []]
 
+        # This also covers hosts without a lineage endpoint.
+        selected_error = _antigravity_ownership_error(antigravity_ownership_blockers(
+            conn, session_ids, scope_digests=selected_ownership_digests, require_scope_digest=True,
+        ))
+        if selected_error:
+            return selected_error
         accepted_predecessors = lineage.get("accepted_predecessors")
         predecessor_blockers = share_predecessor_blockers(
             conn,
@@ -4414,6 +4592,11 @@ def submit_share_to_hosted(
                 "error": "Finalized share no longer matches the confirmed project scope.",
                 "status": 409,
             }
+        selected_error = _antigravity_ownership_error(antigravity_ownership_blockers(
+            conn, packaged_session_ids, scope_digests=selected_ownership_digests, require_scope_digest=True,
+        ))
+        if selected_error:
+            return selected_error
         session_ids = packaged_session_ids
         if not lineage.get("supported"):
             break
@@ -4427,6 +4610,8 @@ def submit_share_to_hosted(
                 capabilities=capabilities,
                 excluded_projects=settings.get("excluded_projects"),
                 included_session_ids=set(session_ids),
+                ownership_scope_digests=manifest.get("antigravity_ownership_scope_digests"),
+                require_scope_digest=True,
             )
         except urllib.error.HTTPError as exc:
             return _hosted_http_error_result(exc)
@@ -4543,6 +4728,7 @@ def submit_share_to_hosted(
         accepted_predecessors=accepted_predecessors,
         packaged_session_ids=session_ids,
         excluded_projects=settings.get("excluded_projects"),
+        ownership_scope_digests=manifest.get("antigravity_ownership_scope_digests"),
     )
     if final_gate_error:
         return final_gate_error
@@ -7188,6 +7374,11 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             cached = _load_finalized_share_export(share_id)
             if cached is not None:
                 export_dir, finalized_manifest = cached
+                if not _completed_share(share):
+                    error = _packaged_antigravity_ownership_error(conn, finalized_manifest)
+                    if error:
+                        _json_response(self, error, 409)
+                        return
                 share["manifest"] = finalized_manifest
                 try:
                     zip_path, _reused = _finalized_share_zip(export_dir)
@@ -7355,6 +7546,12 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                         "ai_failure_modes": session.get("ai_failure_modes"),
                     })
 
+            if not _completed_share(share):
+                # Check the actual preview payload even if the manifest is missing.
+                error = _packaged_antigravity_ownership_error(conn, {**manifest, "sessions": previews})
+                if error:
+                    _json_response(self, error, 409)
+                    return
             file_size = sessions_file.stat().st_size
 
             _json_response(self, {
@@ -7548,6 +7745,14 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 _json_response(self, {"error": f"Failed to build upload zip: {exc}"}, 500)
                 return
             _record_elapsed_ms(timings_ms, "zip_finalize", zip_started)
+            if not _completed_share(share):
+                ownership_error = _packaged_antigravity_ownership_error(conn, manifest)
+                if ownership_error:
+                    _set_share_package_progress(share_id, stage="failed",
+                        message="Packaging stopped at a local safety gate.", progress=90,
+                        timings_ms=timings_ms)
+                    _json_response(self, ownership_error, 409)
+                    return
             _record_elapsed_ms(timings_ms, "total", package_started)
             package_status = _set_share_package_progress(
                 share_id,
@@ -7592,7 +7797,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return
 
             settings = get_effective_share_settings(conn, load_config())
-            export_dir, _manifest, error = _prepare_share_export_for_upload(
+            export_dir, manifest, error = _prepare_share_export_for_upload(
                 conn,
                 share_id,
                 share,
@@ -7614,6 +7819,11 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 _json_response(self, {"error": f"Failed to build download zip: {exc}"}, 500)
                 return
 
+            if not _completed_share(share):
+                ownership_error = _packaged_antigravity_ownership_error(conn, manifest)
+                if ownership_error:
+                    _json_response(self, ownership_error, 409)
+                    return
             date_str = datetime.now(timezone.utc).strftime("%Y%m%d")
             filename = f"clawjournal-share-{share_id[:8]}-{date_str}.zip"
             self.send_response(200)
@@ -7638,7 +7848,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             settings = get_effective_share_settings(conn, load_config())
             document = upload_originals.prepare(conn, share_id, settings)
             if body.get("download") is True:
-                export_dir, _, error = _prepare_share_export_for_upload(
+                export_dir, manifest, error = _prepare_share_export_for_upload(
                     conn, share_id, get_share(conn, share_id), settings, reuse_finalized=True)
                 if error or export_dir is None:
                     _json_response(self, error or {"error": "Prepare the redacted ZIP first."}, 409)
@@ -7647,6 +7857,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 raw = upload_originals.checked_bytes(conn, share_id, settings,
                     approved_digest=body.get("preview_digest"), redacted=redacted,
                     current_settings=lambda: get_effective_share_settings(conn, load_config()))
+                error = _packaged_antigravity_ownership_error(conn, manifest)
+                if error:
+                    _json_response(self, error, 409)
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Disposition", 'attachment; filename="original-conversations.json"')

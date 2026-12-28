@@ -44,6 +44,7 @@ _INDEX_HEALTH: dict[str, Any] = {
 _SESSION_STATE_COLUMNS = (
     "session_id",
     "project",
+    "project_memberships",
     "source",
     "display_title",
     "review_status",
@@ -102,6 +103,7 @@ _FINDING_DECISION_COLUMNS = (
 
 _DURABLE_TABLES = (
     "policies",
+    "antigravity_unresolved_ownership",
     "findings_allowlist",
     "shares",
     "share_sessions",
@@ -670,7 +672,19 @@ def _recovery_snapshot(
             snapshot[table] = []
             continue
         try:
-            snapshot[table] = _select_all(conn, table)
+            if table == "antigravity_unresolved_ownership":
+                # A renamed key would be silently skipped by _insert_rows.
+                rows = _select_columns(
+                    conn, table, ("session_id",), required=frozenset({"session_id"}),
+                )
+                snapshot[table] = [
+                    row for row in rows
+                    if isinstance(row["session_id"], str) and row["session_id"].strip()
+                ]
+                if len(snapshot[table]) != len(rows):
+                    errors.append(table.replace("_", " "))
+            else:
+                snapshot[table] = _select_all(conn, table)
         except sqlite3.DatabaseError:
             snapshot[table] = []
             errors.append(table.replace("_", " "))
@@ -1559,7 +1573,7 @@ def _restore_session_state(
                     segment_index, segment_start_message, segment_end_message,
                     segment_reason, segment_sealed, logical_session_id,
                     checkpoint_active, logical_revision, hold_state,
-                    embargo_until, content_revision
+                    embargo_until, content_revision, project_memberships
                 ) VALUES (
                     :session_id, :project, :source, :display_title, 'new',
                     NULL, NULL, NULL, :blob_path, :raw_source_path,
@@ -1569,11 +1583,12 @@ def _restore_session_state(
                     :segment_start_message, :segment_end_message,
                     :segment_reason, :segment_sealed, :logical_session_id,
                     :checkpoint_active, :logical_revision, 'pending_review',
-                    NULL, :content_revision
+                    NULL, :content_revision, :project_memberships
                 )""",
                 {
                     "session_id": session_id,
                     "project": row.get("project") or "recovered",
+                    "project_memberships": row.get("project_memberships"),
                     "source": row.get("source") or "recovered",
                     "display_title": row.get("display_title") or "Recovered trace",
                     "blob_path": row.get("blob_path"),
@@ -1819,6 +1834,39 @@ def _restore_snapshot(
         counts["policies"] = _insert_rows(
             conn, "policies", snapshot.get("policies", [])
         )
+        counts["antigravity_unresolved_ownership"] = _insert_rows(
+            conn, "antigravity_unresolved_ownership",
+            snapshot.get("antigravity_unresolved_ownership", []),
+        )
+        # The rebuild's scan cannot remove durable uncertainty that was
+        # recorded in the old index. Reapply it including restored lineage.
+        ownership_state_unreadable = bool({
+            "antigravity unresolved ownership",
+            "database schema",
+            "database schema and durable safety state",
+        }.intersection(unreadable_state))
+        index_module.mark_antigravity_ownership_unresolved(
+            conn, (), source_unavailable=ownership_state_unreadable,
+        )
+        # A rescan may see fewer workspaces than the old index. Until
+        # ownership is settled, neither set of known exclusions can be lost.
+        prior_scopes = {
+            row["session_id"]: row.get("project_memberships")
+            for row in snapshot.get("sessions", []) if row.get("source") == "antigravity"
+        }
+        for current in conn.execute(
+            """SELECT s.session_id, s.project_memberships FROM sessions s
+               JOIN antigravity_unresolved_ownership u ON u.session_id = s.session_id
+               WHERE s.source = 'antigravity'"""
+        ).fetchall():
+            index_module._widen_deferred_antigravity_scope(
+                conn, current, prior_scopes.get(current["session_id"]),
+            )
+        if ownership_state_unreadable:
+            warnings.append(
+                "Antigravity ownership restrictions could not be recovered. "
+                "Revalidate native ownership before sharing rebuilt Antigravity traces."
+            )
         counts["findings_allowlist"] = _insert_rows(
             conn,
             "findings_allowlist",

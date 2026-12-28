@@ -66,6 +66,246 @@ def _settled_session(session_id, content=None):
     }
 
 
+def _antigravity_session(session_id, *, parent=None, compact=False):
+    session = _settled_session(session_id, content="Synthetic research trace")
+    session.update(
+        source="antigravity", project="antigravity:public",
+        project_memberships=["antigravity:public"], parent_session_id=parent,
+        raw_source_path=f"/synthetic/{session_id}/" + (
+            "transcript.jsonl" if compact else "transcript_full.jsonl"
+        ),
+    )
+    if compact:
+        session["_antigravity_compact_ownership_verified"] = True
+    return session
+
+
+def test_deferred_existing_full_ownership_blocks_selection_and_export(conn, tmp_path):
+    from clawjournal.workbench import index
+
+    root = _antigravity_session("root")
+    child = _antigravity_session("child", parent="root")
+    other = _antigravity_session("other")
+    index.upsert_sessions(conn, [root, child, other])
+    draft = index.create_share(conn, ["root", "child"])
+    before = index.get_session_detail(conn, "child")
+    ambiguous = {**child, "_antigravity_ownership_unconfirmed": "ancestry"}
+    index.upsert_sessions(conn, [ambiguous])
+    ready = index.get_share_ready_stats(conn, include_unapproved=True)["sessions"]
+    assert "child" not in {row["session_id"] for row in ready}
+    assert "other" in {row["session_id"] for row in ready}
+    assert index.get_session_detail(conn, "child") == before
+    output = tmp_path / "blocked"
+    _, manifest = index.export_share_to_disk(
+        conn, draft, index.get_share(conn, draft), output_path=str(output),
+    )
+    assert manifest["blocked"] and manifest["block_reason"] == "antigravity-ownership-unverified"
+    assert not (output / "sessions.jsonl").exists()
+
+
+def test_full_antigravity_scope_shrink_preserves_prior_private_scope_until_revalidated(
+    conn, tmp_path, monkeypatch,
+):
+    from clawjournal.workbench import index
+
+    _mock_gate_engines(monkeypatch)
+    root = _antigravity_session("scope-root")
+    child = _antigravity_session("scope-child", parent="scope-root")
+    safe = _antigravity_session("scope-safe")
+    for row in (root, child):
+        row["project_memberships"] = ["antigravity:public", "antigravity:private"]
+    index.upsert_sessions(conn, [root, child, safe])
+    index.update_session(conn, "scope-root", status="approved", notes="Keep the reviewed trace")
+    index.update_session(conn, "scope-child", status="approved")
+    prior = {sid: index.get_session_detail(conn, sid) for sid in ("scope-root", "scope-child")}
+    share_id = index.create_share(conn, ["scope-root", "scope-child", "scope-safe"])
+
+    def ready(excluded):
+        return {row["session_id"] for row in index.get_share_ready_stats(
+            conn, include_unapproved=True, excluded_projects=excluded,
+        )["sessions"]}
+
+    assert ready(["antigravity:private"]) == {"scope-safe"}
+    narrowed = [
+        {**row, "project_memberships": ["antigravity:public"]}
+        for row in (root, child)
+    ]
+    deferred, accepted = set(), set()
+    index.upsert_sessions(
+        conn, narrowed, deferred_session_ids=deferred,
+        ownership_verified_ids={"scope-root", "scope-child"}, revalidated_session_ids=accepted,
+    )
+    index.resolve_antigravity_ownership(conn, accepted)
+    assert ready([]) == {"scope-safe"}
+    assert ready(["antigravity:private"]) == {"scope-safe"}
+    assert deferred == {"scope-root", "scope-child"}
+    assert not accepted
+    for sid in prior:
+        current = index.get_session_detail(conn, sid)
+        assert current["project_memberships"] == prior[sid]["project_memberships"]
+        assert current["content_revision"] == prior[sid]["content_revision"]
+        assert current["review_status"] == prior[sid]["review_status"]
+        assert current["messages"] == prior[sid]["messages"]
+        assert current["reviewer_notes"] == prior[sid]["reviewer_notes"]
+    with pytest.raises(index.RevisionConflictError):
+        index.create_share(conn, ["scope-root", "scope-child"])
+    _, blocked = index.export_share_to_disk(
+        conn, share_id, index.get_share(conn, share_id), output_path=str(tmp_path / "blocked"),
+    )
+    assert blocked["blocked"]
+    assert not (tmp_path / "blocked" / "sessions.jsonl").exists()
+
+    # A later stable observation that corroborates all established scope
+    # restores eligibility without changing content or review. Exclusion
+    # still removes the recovered mixed-workspace traces.
+    wider = {**safe, "project_memberships": ["antigravity:public", "antigravity:secondallowed"]}
+    index.upsert_sessions(
+        conn, [root, child, wider],
+        ownership_verified_ids={"scope-root", "scope-child", "scope-safe"},
+        revalidated_session_ids=accepted,
+    )
+    index.resolve_antigravity_ownership(conn, accepted)
+    assert ready([]) == {"scope-root", "scope-child", "scope-safe"}
+    assert ready(["antigravity:private"]) == {"scope-safe"}
+    for sid in prior:
+        current = index.get_session_detail(conn, sid)
+        assert current["content_revision"] == prior[sid]["content_revision"]
+        assert current["review_status"] == prior[sid]["review_status"]
+    assert set(index.get_session_detail(conn, "scope-safe")["project_memberships"]) == {
+        "antigravity:public", "antigravity:secondallowed",
+    }
+
+
+def test_unresolved_ownership_survives_reopen_and_requires_verified_ancestry(conn):
+    from clawjournal.workbench import index
+
+    root = _antigravity_session("root")
+    child = _antigravity_session("child", parent="root")
+    grandchild = _antigravity_session("grandchild", parent="child")
+    safe = _antigravity_session("safe")
+    index.upsert_sessions(conn, [root, child, grandchild, safe, _settled_session("claude")])
+    index.set_hold_state(conn, "child", "pending_review", changed_by="test")
+    previous = index.get_session_detail(conn, "child")
+    affected = index.mark_antigravity_ownership_unresolved(
+        conn, ["root"], parents={"fresh": ["grandchild"]},
+    )
+    assert affected == {"root", "child", "grandchild", "fresh"}
+    reopened = index.open_index()
+    try:
+        assert index.get_session_detail(reopened, "child") == previous
+        assert {row["session_id"] for row in reopened.execute(
+            "SELECT session_id FROM antigravity_unresolved_ownership"
+        )} == affected
+        assert {row["session_id"] for row in index.get_share_ready_stats(
+            reopened, include_unapproved=True,
+        )["sessions"]} == {"safe", "claude"}
+        with pytest.raises(index.RevisionConflictError):
+            index.create_share(reopened, ["grandchild"])
+        # Partial verification cannot resolve a descendant's ancestry.
+        index.resolve_antigravity_ownership(reopened, {"child", "grandchild"})
+        assert index.antigravity_ownership_blockers(reopened, ["child", "grandchild"])
+        weaker = {**child, "messages": [{"role": "user", "content": "Unconfirmed replacement"}]}
+        index.upsert_sessions(reopened, [weaker])
+        assert index.get_session_detail(reopened, "child") == previous
+        accepted = set()
+        index.upsert_sessions(
+            reopened, [root, child, grandchild], ownership_verified_ids=affected,
+            revalidated_session_ids=accepted,
+        )
+        assert accepted == {"root", "child", "grandchild"}
+        index.resolve_antigravity_ownership(reopened, accepted)
+        assert not index.antigravity_ownership_blockers(reopened, accepted)
+        assert index.get_session_detail(reopened, "child") == previous
+        assert {row["session_id"] for row in reopened.execute(
+            "SELECT session_id FROM antigravity_unresolved_ownership"
+        )} == {"fresh"}
+        index.mark_antigravity_ownership_unresolved(reopened, (), source_unavailable=True)
+        assert {row["session_id"] for row in index.get_share_ready_stats(
+            reopened, include_unapproved=True,
+        )["sessions"]} == {"claude"}
+    finally:
+        reopened.close()
+
+
+def test_compact_scope_digest_is_representation_independent_but_binds_memberships(conn):
+    from clawjournal.workbench import index
+
+    full = _antigravity_session("root")
+    index.upsert_sessions(conn, [full])
+    original = index.antigravity_ownership_scope_digests(conn, ["root"])
+    compact = _antigravity_session("root", compact=True)
+    index.upsert_sessions(conn, [compact])
+    assert index.antigravity_ownership_scope_digests(conn, ["root"]) == original
+    assert not index.antigravity_ownership_blockers(
+        conn, ["root"], scope_digests=original, require_scope_digest=True,
+    )
+    assert index.antigravity_ownership_blockers(conn, ["root"], require_scope_digest=True)
+    compact["project_memberships"] = ["antigravity:public", "antigravity:private"]
+    index.upsert_sessions(conn, [compact])
+    assert not index.antigravity_ownership_blockers(conn, ["root"])
+    assert index.antigravity_ownership_blockers(conn, ["root"], scope_digests=original)
+
+
+def test_compact_scope_mismatch_blocks_legacy_export_but_known_exclusion_allows_safe_subset(
+    conn, tmp_path, monkeypatch,
+):
+    from clawjournal.workbench import index
+
+    _mock_gate_engines(monkeypatch)
+    compact = _antigravity_session("compact", parent="allowed", compact=True)
+    compact["project_memberships"].append("antigravity:allowed")
+    safe = _antigravity_session("safe")
+    index.upsert_sessions(conn, [compact, safe])
+    share_id = index.create_share(conn, ["compact", "safe"])
+    original_dir, original_manifest = index.export_share_to_disk(
+        conn, share_id, index.get_share(conn, share_id), output_path=str(tmp_path / "draft"),
+    )
+    assert not original_manifest.get("blocked")
+    prior_payload = (original_dir / "sessions.jsonl").read_bytes()
+    prior_manifest = (original_dir / "manifest.json").read_bytes()
+    index.upsert_sessions(conn, [{
+        **compact, "parent_session_id": "private",
+        "project_memberships": ["antigravity:public", "antigravity:private"],
+    }])
+    assert index.antigravity_ownership_blockers(conn, ["compact"])
+    _, blocked = index.export_share_to_disk(
+        conn, share_id, index.get_share(conn, share_id), output_path=str(original_dir),
+    )
+    assert blocked["block_reason"] == "antigravity-ownership-unverified"
+    assert (original_dir / "sessions.jsonl").read_bytes() == prior_payload
+    assert (original_dir / "manifest.json").read_bytes() == prior_manifest
+    _, safe_manifest = index.export_share_to_disk(
+        conn, share_id, index.get_share(conn, share_id),
+        output_path=str(tmp_path / "safe"), excluded_projects=["antigravity:private"],
+    )
+    assert not safe_manifest.get("blocked")
+    assert [row["session_id"] for row in safe_manifest["sessions"]] == ["safe"]
+    assert set(safe_manifest["antigravity_ownership_scope_digests"]) == {"safe"}
+
+
+def test_direct_export_rechecks_ownership_after_initial_scanners(conn, tmp_path, monkeypatch):
+    from clawjournal.workbench import index, share_gate
+
+    _mock_gate_engines(monkeypatch)
+    index.upsert_sessions(conn, [_antigravity_session("root")])
+    share_id = index.create_share(conn, ["root"])
+    output = tmp_path / "export"
+    original = share_gate.run_share_gate
+
+    def scan_then_conflict(path, manifest, *, conn):
+        report = original(path, manifest, conn=conn)
+        index.mark_antigravity_ownership_unresolved(conn, ["root"])
+        return report
+
+    monkeypatch.setattr(share_gate, "run_share_gate", scan_then_conflict)
+    _, manifest = index.export_share_to_disk(
+        conn, share_id, index.get_share(conn, share_id), output_path=str(output),
+    )
+    assert manifest["block_reason"] == "antigravity-ownership-unverified"
+    assert list(output.iterdir()) == []
+    assert index.get_share(conn, share_id)["status"] == "draft"
+
+
 class TestReleaseGate:
     def test_default_auto_redacted_is_shareable(self, conn):
         upsert_sessions(conn, [_settled_session("a"), _settled_session("b")])
@@ -1622,3 +1862,28 @@ class TestSecretScanGate:
         scan = manifest["redaction_summary"]["secret_scan"]
         assert scan["bypassed"] is True
         assert manifest["redaction_summary"]["trufflehog"]["bypassed"] is True
+
+
+@pytest.mark.parametrize("compact", [True, False])
+@pytest.mark.parametrize("scope", [None, "[]", "{", '["antigravity:other"]'])
+def test_antigravity_share_rejects_missing_or_conflicting_index_scope(conn, compact, scope):
+    from clawjournal.workbench import index
+
+    index.upsert_sessions(conn, [_antigravity_session("reviewed", compact=compact)])
+    assert not index.antigravity_ownership_blockers(conn, ["reviewed"])
+    with conn:
+        conn.execute("UPDATE sessions SET project_memberships = ? WHERE session_id = 'reviewed'", (scope,))
+    assert index.antigravity_ownership_blockers(conn, ["reviewed"])
+    assert not index.get_share_ready_stats(conn, include_unapproved=True)["sessions"]
+    with pytest.raises(index.RevisionConflictError):
+        index.create_share(conn, ["reviewed"])
+
+
+def test_empty_workspace_lists_are_not_proof_even_if_both_match(conn):
+    from clawjournal.workbench import index
+
+    trace = _antigravity_session("empty", compact=True)
+    trace["project_memberships"] = []
+    index.upsert_sessions(conn, [trace])
+    assert index.antigravity_ownership_blockers(conn, ["empty"])
+    assert not index.get_session_detail(conn, "empty").get("_antigravity_compact_ownership_verified")

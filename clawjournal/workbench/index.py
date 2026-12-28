@@ -6,10 +6,11 @@ import logging
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -455,6 +456,13 @@ CREATE TABLE IF NOT EXISTS policies (
     value        TEXT NOT NULL,
     reason       TEXT,
     created_at   TEXT NOT NULL
+);
+
+-- Ownership uncertainty can outlive a scan and can concern a native ID
+-- whose transcript was skipped before it could be indexed. Store this
+-- separately from user review, holds, known workspace scope and blobs.
+CREATE TABLE IF NOT EXISTS antigravity_unresolved_ownership (
+    session_id TEXT PRIMARY KEY NOT NULL CHECK(length(trim(session_id)) > 0)
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(review_status);
@@ -2536,13 +2544,248 @@ def _antigravity_compact_source(session: Mapping[str, Any]) -> bool:
     )
 
 
+def _antigravity_scope_matches_blob(blob: dict[str, Any] | None, row: Mapping[str, Any]) -> bool:
+    """A malformed or empty scope cannot corroborate another empty scope."""
+    memberships = antigravity_project_memberships(row.get("project_memberships"))
+    project = row.get("project")
+    if not memberships or not isinstance(project, str) or not project:
+        return False
+    if project.startswith("antigravity:") and project not in memberships:
+        return False
+    return bool(
+        blob
+        and not memberships.intersection({"antigravity:", "antigravity:unknown"})
+        and all(blob.get(key) == row.get(key) for key in (
+            "session_id", "source", "raw_source_path", "project", "parent_session_id",
+        ))
+        and antigravity_project_memberships(blob.get("project_memberships")) == memberships
+    )
+
+
 def _verified_antigravity_ownership(blob: dict[str, Any] | None, row: Mapping[str, Any]) -> bool:
-    # The local proof must describe the selected trace and its indexed scope.
     return bool(
         blob and blob.get("_antigravity_compact_ownership_verified") is True
-        and all(blob.get(key) == row.get(key) for key in ("session_id", "source", "raw_source_path", "project", "parent_session_id"))
-        and antigravity_project_memberships(blob.get("project_memberships"))
-        == antigravity_project_memberships(row.get("project_memberships"))
+        and _antigravity_scope_matches_blob(blob, row)
+    )
+
+
+def _antigravity_current_ownership(row: Mapping[str, Any]) -> bool:
+    blob = _read_blob_for_revision(row["session_id"], row["blob_path"])
+    if _antigravity_compact_source(row):
+        return _verified_antigravity_ownership(blob, row)
+    return _antigravity_scope_matches_blob(blob, row)
+
+
+def _antigravity_log_directory(session: Mapping[str, Any]) -> str | None:
+    # A change of variant in the same native directory can preserve scope.
+    path = session.get("raw_source_path")
+    return str(Path(path).parent) if isinstance(path, (str, Path)) and path else None
+
+
+def mark_antigravity_ownership_unresolved(
+    conn: sqlite3.Connection,
+    session_ids: Iterable[str],
+    *,
+    parents: Mapping[str, str | Collection[str] | None] | None = None,
+    source_unavailable: bool = False,
+) -> set[str]:
+    """Persist unresolved native IDs and descendants using known lineage."""
+    started_transaction = not conn.in_transaction
+    if started_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        rows = conn.execute(
+            "SELECT session_id, parent_session_id FROM sessions WHERE source = 'antigravity'"
+        ).fetchall()
+        unresolved = {
+            row["session_id"] for row in conn.execute(
+                "SELECT session_id FROM antigravity_unresolved_ownership"
+            )
+        }
+        affected = unresolved | set(session_ids)
+        if source_unavailable:
+            affected.update(row["session_id"] for row in rows)
+        children: dict[str, set[str]] = {}
+        for row in rows:
+            if row["parent_session_id"]:
+                children.setdefault(row["parent_session_id"], set()).add(row["session_id"])
+        for child, evidenced_parents in (parents or {}).items():
+            if isinstance(evidenced_parents, str):
+                evidenced_parents = [evidenced_parents]
+            for parent in evidenced_parents or ():
+                children.setdefault(parent, set()).add(child)
+        pending = list(affected)
+        while pending:
+            for child in children.get(pending.pop(), ()):
+                if child not in affected:
+                    affected.add(child)
+                    pending.append(child)
+        conn.executemany(
+            "INSERT OR IGNORE INTO antigravity_unresolved_ownership (session_id) VALUES (?)",
+            [(sid,) for sid in sorted(affected - unresolved)],
+        )
+        if started_transaction:
+            conn.commit()
+        return affected
+    except BaseException:
+        if started_transaction:
+            conn.rollback()
+        raise
+
+
+def resolve_antigravity_ownership(
+    conn: sqlite3.Connection,
+    verified_session_ids: Iterable[str],
+    *,
+    unresolved_session_ids: Iterable[str] = (),
+) -> None:
+    """Clear restrictions only after all ancestors have accepted current proof."""
+    started_transaction = not conn.in_transaction
+    if started_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        rejected = set(unresolved_session_ids)
+        verified = set(verified_session_ids) - rejected
+        parents = {
+            row["session_id"]: row["parent_session_id"] for row in conn.execute(
+                "SELECT session_id, parent_session_id FROM sessions WHERE source = 'antigravity'"
+            )
+        }
+        unresolved = {
+            row["session_id"] for row in conn.execute(
+                "SELECT session_id FROM antigravity_unresolved_ownership"
+            )
+        }
+        resolved = set()
+        for sid in unresolved & verified:
+            lineage = set()
+            ancestor = sid
+            while ancestor and ancestor not in lineage and ancestor in verified and ancestor in parents:
+                lineage.add(ancestor)
+                ancestor = parents[ancestor]
+            if not ancestor:
+                resolved.add(sid)
+        conn.executemany(
+            "DELETE FROM antigravity_unresolved_ownership WHERE session_id = ?",
+            [(sid,) for sid in sorted(resolved)],
+        )
+        if started_transaction:
+            conn.commit()
+    except BaseException:
+        if started_transaction:
+            conn.rollback()
+        raise
+
+
+def _antigravity_scope_digest(session: Mapping[str, Any], *, compact_verified: bool) -> str:
+    scope = {
+        "session_id": session["session_id"],
+        "source": session.get("source"),
+        "project": session.get("project"),
+        "logical_session_id": session.get("logical_session_id") or session["session_id"],
+        "parent_session_id": session.get("parent_session_id"),
+        "project_memberships": sorted(antigravity_project_memberships(session.get("project_memberships"))),
+        "ownership_verified": not _antigravity_compact_source(session) or compact_verified,
+        "log_directory": _antigravity_log_directory(session),
+    }
+    return "sha256:" + hashlib.sha256(
+        json.dumps(scope, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _antigravity_ownership_rows(
+    conn: sqlite3.Connection, session_ids: Iterable[str],
+) -> list[dict[str, Any]]:
+    ids = sorted(set(session_ids))
+    if not ids:
+        return []
+    placeholders = ",".join("?" for _ in ids)
+    try:
+        rows = conn.execute(
+            "SELECT s.*, u.session_id IS NOT NULL AS ownership_unresolved "
+            "FROM sessions s LEFT JOIN antigravity_unresolved_ownership u "
+            "ON u.session_id = s.session_id "
+            f"WHERE s.source = 'antigravity' AND s.session_id IN ({placeholders})",
+            ids,
+        ).fetchall()
+    except sqlite3.OperationalError as error:
+        if str(error) != "no such table: antigravity_unresolved_ownership":
+            raise
+        # Direct callers of the legacy bundle-to-share migration can reach
+        # this check before open_index initializes the ownership table.
+        # Preserve non-Antigravity behavior and fail closed for any affected
+        # Antigravity selection until the ownership state can be read.
+        rows = conn.execute(
+            "SELECT session_id, 1 AS ownership_unresolved FROM sessions "
+            f"WHERE source = 'antigravity' AND session_id IN ({placeholders})",
+            ids,
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def antigravity_ownership_scope_digests(
+    conn: sqlite3.Connection, session_ids: Iterable[str],
+) -> dict[str, str]:
+    """Current local ownership scope of the selected Antigravity rows."""
+    digests = {}
+    for row in _antigravity_ownership_rows(conn, session_ids):
+        if row["ownership_unresolved"]:
+            continue
+        verified = _antigravity_compact_source(row) and _verified_antigravity_ownership(
+            _read_blob_for_revision(row["session_id"], row["blob_path"]), row,
+        )
+        digests[row["session_id"]] = _antigravity_scope_digest(row, compact_verified=verified)
+    return digests
+
+
+def antigravity_ownership_blockers(
+    conn: sqlite3.Connection,
+    session_ids: Iterable[str],
+    *,
+    scope_digests: Mapping[str, str] | None = None,
+    require_scope_digest: bool = False,
+) -> list[dict[str, Any]]:
+    """Check live eligibility and, when supplied, the artifact's pinned scope."""
+    ids = set(session_ids)
+    blockers = []
+    current_ids = set()
+    for row in _antigravity_ownership_rows(conn, ids):
+        sid = row["session_id"]
+        current_ids.add(sid)
+        verified = not row["ownership_unresolved"] and _antigravity_current_ownership(row)
+        if (row["ownership_unresolved"] or not row["checkpoint_active"]
+                or row["review_status"] == "blocked" or not verified):
+            blockers.append({"session_id": sid, "reason": "antigravity-ownership-unverified"})
+        elif require_scope_digest or scope_digests is not None:
+            expected = scope_digests.get(sid) if isinstance(scope_digests, Mapping) else None
+            if expected != _antigravity_scope_digest(row, compact_verified=verified):
+                blockers.append({"session_id": sid, "reason": "antigravity-ownership-unverified"})
+    # An artifact that claims an Antigravity scope cannot silently lose its
+    # corresponding indexed Antigravity row before egress.
+    if isinstance(scope_digests, Mapping):
+        blockers.extend(
+            {"session_id": sid, "reason": "antigravity-ownership-unverified"}
+            for sid in sorted((set(scope_digests) & ids) - current_ids)
+        )
+    return blockers
+
+
+def antigravity_draft_scope_blockers(
+    conn: sqlite3.Connection, share: Mapping[str, Any], session_ids: Iterable[str],
+) -> list[dict[str, Any]]:
+    """An established scope cannot be replaced by re-exporting the same draft."""
+    manifest = share.get("manifest")
+    if not isinstance(manifest, Mapping) or "antigravity_ownership_scope_digests" not in manifest:
+        # Legacy drafts have no scope binding. Only a fresh, gated export
+        # can establish one. Completed history is handled by its own caller.
+        return []
+    previous = manifest["antigravity_ownership_scope_digests"]
+    ids = set(session_ids)
+    if isinstance(previous, Mapping):
+        # A fresh safe subset can omit explicitly excluded sessions.
+        ids.intersection_update(previous)
+    return antigravity_ownership_blockers(
+        conn, ids, scope_digests=previous, require_scope_digest=True,
     )
 
 
@@ -3713,6 +3956,8 @@ def upsert_sessions(
     *,
     stats: dict[str, int] | None = None,
     deferred_session_ids: set[str] | None = None,
+    ownership_verified_ids: Collection[str] | None = None,
+    revalidated_session_ids: set[str] | None = None,
 ) -> int:
     """Index parsed sessions into the database.
 
@@ -3726,6 +3971,8 @@ def upsert_sessions(
     ``unchanged`` counts without changing the legacy integer return value.
     Deferred compact Antigravity sessions are added to ``deferred_session_ids``
     if supplied, so the caller can skip rebuilding findings for their old rows.
+    Accepted Antigravity sessions with independent scan evidence are added to
+    ``revalidated_session_ids`` for resolution after the complete scan.
     """
     counts = {"inserted": 0, "updated": 0, "unchanged": 0}
     if stats is not None:
@@ -3738,9 +3985,17 @@ def upsert_sessions(
     indexed_families: dict[str, dict[str, int | None]] = {}
     fresh_family_members: dict[str, set[str]] = {}
     collapsed_families: set[str] = set()
+    direct_conflicts: set[str] = set()
     for session in sessions:
         logical_id = _declared_logical_session_id(session)
         session_id = session.get("session_id")
+        evidence = session.get("_antigravity_unresolved_ancestors")
+        if (
+            session.get("source") == "antigravity"
+            and session.get("_antigravity_ownership_unconfirmed") == "ancestry"
+            and isinstance(evidence, tuple)
+        ):
+            direct_conflicts.update(sid for sid in evidence if isinstance(sid, str) and sid)
         if logical_id is not None and isinstance(session_id, str) and session_id:
             index = session.get("segment_index")
             declared_families.setdefault(logical_id, {})[session_id] = (
@@ -3748,6 +4003,9 @@ def upsert_sessions(
                 if isinstance(index, int) and not isinstance(index, bool) and index >= 0
                 else None
             )
+    # Persist skipped ancestors before filtering or writing individual rows.
+    if direct_conflicts:
+        mark_antigravity_ownership_unresolved(conn, direct_conflicts)
     collapsed_families.update(
         logical_id
         for logical_id, members in declared_families.items()
@@ -3802,6 +4060,9 @@ def upsert_sessions(
         if not project or not source:
             continue
 
+        if "_antigravity_unresolved_ancestors" in session:
+            session = session.copy()
+            session.pop("_antigravity_unresolved_ancestors")
         memberships = session.get("project_memberships")
         memberships_json = json.dumps(memberships) if memberships is not None else None
         session_key = _derive_session_key_from_source(
@@ -3847,7 +4108,31 @@ def upsert_sessions(
             "SELECT * FROM sessions WHERE session_id = ?",
             (session_id,),
         ).fetchone()
-        raw_source_path = session.get("raw_source_path")
+        ownership_unresolved = source == "antigravity" and conn.execute(
+            "SELECT 1 FROM antigravity_unresolved_ownership WHERE session_id = ?",
+            (session_id,),
+        ).fetchone() is not None
+        if ownership_unresolved and (
+            session_id not in (ownership_verified_ids or ())
+            or (
+                existing is not None
+                and (
+                    not antigravity_project_memberships(existing["project_memberships"]).issubset(
+                        antigravity_project_memberships(memberships)
+                    )
+                    or (
+                        existing["parent_session_id"] is not None
+                        and existing["parent_session_id"] != session.get("parent_session_id")
+                    )
+                )
+            )
+        ):
+            # A later incomplete scan must not replace the evidence or
+            # discard previously established scope while ownership is held.
+            _widen_deferred_antigravity_scope(conn, existing, memberships)
+            if deferred_session_ids is not None:
+                deferred_session_ids.add(session_id)
+            continue
         if source == "antigravity" and session.get("_antigravity_full_log_unreadable"):
             # Discovery-only marker: never part of the stored blob.
             session = session.copy()
@@ -3865,6 +4150,13 @@ def upsert_sessions(
                 # row; a missing full log still falls back to the compact one.
                 logger.warning("Deferring compact Antigravity import while the indexed full log is unreadable")
                 _widen_deferred_antigravity_scope(conn, existing, memberships)
+                if (
+                    session.get("_antigravity_ownership_unconfirmed") == "ancestry"
+                    or antigravity_project_memberships(existing["project_memberships"])
+                    != antigravity_project_memberships(memberships)
+                    or existing["parent_session_id"] != session.get("parent_session_id")
+                ):
+                    mark_antigravity_ownership_unresolved(conn, [session_id])
                 if deferred_session_ids is not None:
                     deferred_session_ids.add(session_id)
                 continue
@@ -3889,10 +4181,13 @@ def upsert_sessions(
                 and antigravity_project_memberships(existing["project_memberships"])
                 == antigravity_project_memberships(memberships)
                 and bool(antigravity_project_memberships(memberships))
+                and not ownership_unresolved
             )
             if not indexed_root:
                 logger.warning("Deferring Antigravity import with unresolved compact ownership")
                 _widen_deferred_antigravity_scope(conn, existing, memberships)
+                if existing is not None or session["_antigravity_ownership_unconfirmed"] == "ancestry":
+                    mark_antigravity_ownership_unresolved(conn, [session_id])
                 if deferred_session_ids is not None:
                     deferred_session_ids.add(session_id)
                 continue
@@ -3903,12 +4198,12 @@ def upsert_sessions(
             existing is not None
             and source == "antigravity"
             and existing["source"] == "antigravity"
-            and isinstance(raw_source_path, (str, Path))
-            and Path(raw_source_path).name == "transcript.jsonl"
         ):
-            # An unreadable full log can leave a stale compact log as the
-            # only candidate. Do not let it drop already established
-            # workspace or parent ownership, which may enforce exclusions.
+            # A stable full transcript can retain historical conversation
+            # content even when current producer metadata omits a workspace.
+            # Neither representation may drop established membership that
+            # enforces exclusions. Keep the historical row and blob while
+            # durable uncertainty restricts it and its known descendants.
             previous_memberships = antigravity_project_memberships(existing["project_memberships"])
             if existing["project"].startswith("antigravity:"):
                 previous_memberships.add(existing["project"])
@@ -3917,10 +4212,15 @@ def upsert_sessions(
             previous_parent = existing["parent_session_id"]
             if (
                 not previous_memberships.issubset(current_memberships)
-                or (previous_parent and previous_parent != session.get("parent_session_id"))
+                or (
+                    _antigravity_compact_source(session)
+                    and previous_parent
+                    and previous_parent != session.get("parent_session_id")
+                )
             ):
-                logger.warning("Deferring compact Antigravity import with unconfirmed indexed ownership")
+                logger.warning("Deferring Antigravity import with unconfirmed indexed ownership")
                 _widen_deferred_antigravity_scope(conn, existing, memberships)
+                mark_antigravity_ownership_unresolved(conn, [session_id])
                 if deferred_session_ids is not None:
                     deferred_session_ids.add(session_id)
                 continue
@@ -4397,6 +4697,24 @@ def upsert_sessions(
             counts["updated"] += 1
         else:
             counts["unchanged"] += 1
+
+        if (
+            source == "antigravity"
+            and revalidated_session_ids is not None
+            and session_id in (ownership_verified_ids or ())
+        ):
+            current = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,),
+            ).fetchone()
+            if (
+                current["parent_session_id"] == session.get("parent_session_id")
+                and antigravity_project_memberships(current["project_memberships"])
+                == antigravity_project_memberships(memberships)
+                and (not _antigravity_compact_source(session) or _verified_antigravity_ownership(
+                    _read_blob_for_revision(session_id, current["blob_path"]), dict(current),
+                ))
+            ):
+                revalidated_session_ids.add(session_id)
 
         if logical_id is not None:
             segment_index = session.get("segment_index")
@@ -7175,6 +7493,10 @@ def create_share(
         if inactive_blockers:
             raise RevisionConflictError(inactive_blockers)
 
+        ownership_blockers = antigravity_ownership_blockers(conn, found_sessions)
+        if ownership_blockers:
+            raise RevisionConflictError(ownership_blockers)
+
         reviewed: dict[str, dict[str, Any]] = {}
         if review_snapshot_ids is not None:
             from .review_snapshots import ReviewSnapshotError, load_review_snapshot
@@ -8533,6 +8855,10 @@ def get_share_ready_stats(
     where_clauses: list[str] = []
     params: list[Any] = []
     where_clauses.append("COALESCE(s.checkpoint_active, 1) = 1")
+    where_clauses.append(
+        "NOT (s.source = 'antigravity' AND EXISTS ("
+        "SELECT 1 FROM antigravity_unresolved_ownership u WHERE u.session_id = s.session_id))"
+    )
     if include_unapproved:
         where_clauses.append(
             "s.review_status IN ('new', 'shortlisted', 'approved')"
@@ -8672,8 +8998,7 @@ def get_share_ready_stats(
         ]
     sessions = [
         session for session in sessions
-        if not _antigravity_compact_source(session)
-        or _verified_antigravity_ownership(_read_blob_for_revision(session["session_id"], session["blob_path"]), session)
+        if session.get("source") != "antigravity" or _antigravity_current_ownership(session)
     ]
     for session in sessions:
         # Ownership proof is a local eligibility check, not a Share-ready
@@ -8904,6 +9229,17 @@ def export_share_to_disk(
         manifest["blocked_sessions"] = blockers
         return export_dir, manifest
 
+    def block_ownership_conflicts(
+        blockers: list[dict[str, Any]],
+    ) -> tuple[Path, dict[str, Any]]:
+        manifest.update(
+            blocked=True,
+            block_reason="antigravity-ownership-unverified",
+            block_message="Antigravity trace ownership could not be independently confirmed. Rescan and review the trace before sharing.",
+            blocked_sessions=blockers,
+        )
+        return export_dir, manifest
+
     stale_rows = share_revision_blockers(conn, share_id)
     if stale_rows:
         return block_revision_conflicts(stale_rows)
@@ -8914,6 +9250,19 @@ def export_share_to_disk(
     selected_sessions = (
         current_share.get("sessions", []) if current_share is not None else []
     )
+    included_ids = [
+        row["session_id"] for row in selected_sessions
+        if not session_matches_excluded_projects(row, excluded_projects)
+    ]
+    scope_digests = antigravity_ownership_scope_digests(conn, included_ids)
+    previous_scope_blockers = antigravity_draft_scope_blockers(conn, current_share or {}, included_ids)
+    if previous_scope_blockers:
+        return block_ownership_conflicts(previous_scope_blockers)
+    ownership_blockers = antigravity_ownership_blockers(
+        conn, included_ids, scope_digests=scope_digests, require_scope_digest=True,
+    )
+    if ownership_blockers:
+        return block_ownership_conflicts(ownership_blockers)
     prepared: list[tuple[dict[str, Any], dict[str, Any], str, str | None]] = []
     skipped_session_ids: list[str] = []
     boundary_skips: list[dict[str, str]] = []
@@ -8932,9 +9281,16 @@ def export_share_to_disk(
         if detail is None:
             skipped_session_ids.append(session_id)
             continue
-        if _antigravity_compact_source(detail) and detail.get("_antigravity_compact_ownership_verified") is not True:
-            ownership_blockers.append({"session_id": session_id, "reason": "antigravity-ownership-unverified"})
-            continue
+        if detail.get("source") == "antigravity":
+            detail_verified = detail.get("_antigravity_compact_ownership_verified") is True
+            if (
+                (_antigravity_compact_source(detail) and not detail_verified)
+                or scope_digests.get(session_id) != _antigravity_scope_digest(
+                    detail, compact_verified=detail_verified,
+                )
+            ):
+                ownership_blockers.append({"session_id": session_id, "reason": "antigravity-ownership-unverified"})
+                continue
         expected_revision = selected.get("share_content_revision")
         actual_revision = compute_content_revision(detail)
         if actual_revision != expected_revision:
@@ -8954,13 +9310,7 @@ def export_share_to_disk(
     if preflight_blockers:
         return block_revision_conflicts(preflight_blockers)
     if ownership_blockers:
-        manifest.update(
-            blocked=True,
-            block_reason="antigravity-ownership-unverified",
-            block_message="Compact trace ownership could not be independently confirmed. Rescan and review the trace before sharing.",
-            blocked_sessions=ownership_blockers,
-        )
-        return export_dir, manifest
+        return block_ownership_conflicts(ownership_blockers)
     if any(detail.get("source") == "antigravity" for _, detail, _, _ in prepared):
         manifest["antigravity_ownership_verified"] = True
 
@@ -9016,7 +9366,18 @@ def export_share_to_disk(
                     block_message='No trace could be safely exported. See blocked_sessions.',
                     blocked_sessions=boundary_skips)
                 return export_dir, manifest
-        os.replace(tmp_sessions_file, sessions_file)
+        emitted_ids = [item["session_id"] for item in manifest["sessions"]]
+        emitted_scope = {sid: scope_digests[sid] for sid in emitted_ids if sid in scope_digests}
+        blockers = antigravity_ownership_blockers(
+            conn, emitted_ids, scope_digests=emitted_scope, require_scope_digest=True,
+        )
+        if blockers:
+            tmp_sessions_file.unlink(missing_ok=True)
+            return block_ownership_conflicts(blockers)
+        if emitted_scope:
+            manifest["antigravity_ownership_scope_digests"] = emitted_scope
+        else:
+            os.replace(tmp_sessions_file, sessions_file)
     except BaseException:
         tmp_sessions_file.unlink(missing_ok=True)
         raise
@@ -9037,9 +9398,31 @@ def export_share_to_disk(
     from ..redaction import trufflehog as trufflehog_scanner
     from .share_gate import build_blocked_sessions, run_share_gate
 
-    model_metadata = _snapshot_share_model_metadata(sessions_file, manifest)
-    gate_report = run_share_gate(sessions_file, manifest, conn=conn)
-    model_blocked = _block_changed_share_model_metadata(sessions_file, manifest, model_metadata)
+    # Keep a mutable Antigravity candidate separate until its scanner pass
+    # and current ownership check finish. The scanner still sees the normal
+    # sessions.jsonl filename; a failed ownership recheck leaves any prior
+    # artifact untouched and exposes no newly written sessions file.
+    try:
+        with (
+            tempfile.TemporaryDirectory(prefix=".share-candidate-", dir=export_dir)
+            if emitted_scope else nullcontext(None)
+        ) as staged:
+            scan_path = sessions_file
+            if staged is not None:
+                scan_path = Path(staged) / "sessions.jsonl"
+                os.replace(tmp_sessions_file, scan_path)
+            model_metadata = _snapshot_share_model_metadata(scan_path, manifest)
+            gate_report = run_share_gate(scan_path, manifest, conn=conn)
+            model_blocked = _block_changed_share_model_metadata(scan_path, manifest, model_metadata)
+            blockers = antigravity_ownership_blockers(
+                conn, emitted_ids, scope_digests=emitted_scope, require_scope_digest=True,
+            )
+            if blockers:
+                return block_ownership_conflicts(blockers)
+            if staged is not None:
+                os.replace(scan_path, sessions_file)
+    finally:
+        tmp_sessions_file.unlink(missing_ok=True)
     scan_policy.write_report(export_dir / "secret-scan.json", gate_report)
     # Legacy artifact + manifest key: the TruffleHog sub-report
     # (verified-only) keeps its historical name so existing consumers

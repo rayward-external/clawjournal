@@ -11,6 +11,7 @@ import os
 import platform
 import re
 import sqlite3
+import stat
 import zipfile
 from collections.abc import Iterable
 from contextlib import closing
@@ -516,7 +517,9 @@ def _build_claude_project_name(
     return _build_project_name(project_dir_name)
 
 
-def discover_projects(source_filter: str | None = None) -> list[dict]:
+def discover_projects(
+    source_filter: str | None = None, *, antigravity_outcome: "AntigravityScanOutcome | None" = None,
+) -> list[dict]:
     """Discover supported source projects with optional source filtering."""
     discovery_by_source = {
         CLAUDE_SOURCE: _discover_claude_projects,
@@ -548,7 +551,10 @@ def discover_projects(source_filter: str | None = None) -> list[dict]:
 
     projects: list[dict[str, Any]] = []
     for discover_fn in discovery_fns:
-        projects.extend(discover_fn())
+        if discover_fn is _discover_antigravity_projects and antigravity_outcome is not None:
+            projects.extend(discover_fn(antigravity_outcome))
+        else:
+            projects.extend(discover_fn())
     return sorted(projects, key=lambda p: (p["display_name"], p["source"]))
 
 
@@ -2015,6 +2021,8 @@ def parse_project_sessions(
     source: str = CLAUDE_SOURCE,
     locator: dict | None = None,
     strict_jsonl: bool = False,
+    *,
+    antigravity_outcome: "AntigravityScanOutcome | None" = None,
 ) -> list[dict]:
     """Parse all sessions for a project into structured dicts."""
     if source == CLAUDE_SCIENCE_SOURCE:
@@ -2036,6 +2044,10 @@ def parse_project_sessions(
         )
 
     if source == ANTIGRAVITY_SOURCE:
+        if antigravity_outcome is not None:
+            return _parse_antigravity_project_sessions(
+                project_dir_name, anonymizer, include_thinking, antigravity_outcome,
+            )
         return _parse_antigravity_project_sessions(
             project_dir_name, anonymizer, include_thinking,
         )
@@ -6187,6 +6199,54 @@ def _antigravity_folders(
     return list(dict.fromkeys(folders)) or [UNKNOWN_ANTIGRAVITY_CWD]
 
 
+@dataclasses.dataclass
+class AntigravityScanOutcome:
+    """Ownership observations from one discovery and parse pass."""
+
+    unresolved_ids: set[str] = dataclasses.field(default_factory=set)
+    verified_ids: set[str] = dataclasses.field(default_factory=set)
+    parents: dict[str, str | None] = dataclasses.field(default_factory=dict)
+    source_unavailable: bool = False
+    _project_index: dict[str, list[dict[str, Any]]] | None = dataclasses.field(default=None, repr=False)
+
+    def mark_unresolved(self, ids: Iterable[str]) -> None:
+        # Include descendants even if they were already parsed in another project.
+        self.unresolved_ids.update(ids)
+        while True:
+            descendants = {sid for sid, parent in self.parents.items() if parent in self.unresolved_ids}
+            if descendants <= self.unresolved_ids:
+                break
+            self.unresolved_ids.update(descendants)
+        self.verified_ids.difference_update(self.unresolved_ids)
+
+    def recheck_verified_ownership(self) -> None:
+        """Invalidate earlier project proof if ownership changes before scan resolution."""
+        if self.source_unavailable or not self.verified_ids:
+            return
+        snapshots = {}
+        checked_ids = set()
+        # Discovery captured one ownership snapshot per conversation. Merge the
+        # verified lineages so shared ancestors are checked only once here.
+        for refs in (self._project_index or {}).values():
+            for ref in refs:
+                sid = ref["id"]
+                if sid in self.verified_ids and ref.get("ownership_snapshot"):
+                    snapshots.update(ref["ownership_snapshot"])
+                    checked_ids.add(sid)
+        try:
+            summaries = _load_antigravity_summaries()
+            workspaces = _load_antigravity_prompt_workspaces()
+        except (OSError, sqlite3.Error, ValueError):
+            logger.warning("Deferring Antigravity CLI ownership revalidation: cannot read project metadata")
+            self.source_unavailable = True
+            self.verified_ids.clear()
+            return
+        changes = _antigravity_ownership_changes(
+            {"ownership_snapshot": snapshots}, summaries, workspaces,
+        )
+        self.mark_unresolved(changes | (self.verified_ids - checked_ids))
+
+
 class _AntigravityOwnershipUnsettled(ValueError):
     """One conversation's ownership evidence cannot be established in this scan."""
 
@@ -6206,8 +6266,8 @@ def _antigravity_log_records(path: Path) -> tuple[list[dict[str, Any]], bool, in
         rows = list(_iter_jsonl(path))
         complete = False
     after = path.stat()
-    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
-        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_mode) != (
+        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_mode,
     ):
         raise RawSourceChanged("Antigravity transcript changed during discovery")
     records = [row for row in rows if isinstance(row, dict)]
@@ -6272,7 +6332,7 @@ def _antigravity_root_prompt(records: Iterable[dict[str, Any]]) -> bool:
     )
 
 
-def _antigravity_transcript(conversation_dir: Path) -> tuple[Path, int, bool, bool] | None:
+def _antigravity_transcript(conversation_dir: Path, stamps: tuple) -> tuple[Path, int, bool, bool] | None:
     """Prefer a usable full log; recover from a stable, ownership-safe compact log.
 
     Returns the log to read, its size, whether the readable full log
@@ -6281,25 +6341,35 @@ def _antigravity_transcript(conversation_dir: Path) -> tuple[Path, int, bool, bo
     """
     logs = conversation_dir / ".system_generated" / "logs"
     full, compact = (logs / name for name in _ANTIGRAVITY_TRANSCRIPT_NAMES)
-    full_size = _kiro_file_size(full)
-    compact_size = _kiro_file_size(compact)
-    if not full_size:
+    full_stamp, compact_stamp = stamps
+    full_unreadable = full_stamp == ("unreadable",)
+    full_size = full_stamp[2] if full_stamp and not full_unreadable and stat.S_ISREG(full_stamp[4]) else 0
+    compact_size = (
+        compact_stamp[2]
+        if compact_stamp and compact_stamp != ("unreadable",) and stat.S_ISREG(compact_stamp[4])
+        else 0
+    )
+    if not full_size and not full_unreadable:
+        if compact_stamp == ("unreadable",):
+            raise _AntigravityOwnershipUnsettled("its compact log is inaccessible")
         return (compact, compact_size, False, False) if compact_size else None
     if not compact_size:
+        if full_unreadable:
+            raise _AntigravityOwnershipUnsettled("its full log is inaccessible with no usable compact log")
         return full, full_size, False, False
 
     from ..raw_sources import RawSourceChanged
 
-    full_error: OSError | None = None
-    try:
-        full_records, full_complete, full_size = _antigravity_log_records(full)
-    except RawSourceChanged:
-        # A writer is still changing the log; do not substitute a potentially
-        # older compact snapshot while ownership and steps are unsettled.
-        raise
-    except OSError as error:
-        full_error = error
-        full_records, full_complete = [], False
+    full_records, full_complete = [], False
+    if not full_unreadable:
+        try:
+            full_records, full_complete, full_size = _antigravity_log_records(full)
+        except RawSourceChanged:
+            # A writer is still changing the log; do not substitute a potentially
+            # older compact snapshot while ownership and steps are unsettled.
+            raise
+        except OSError:
+            full_unreadable = True
     full_usable = _antigravity_has_message(full_records)
     if full_complete and full_usable:
         return full, full_size, False, False
@@ -6309,12 +6379,12 @@ def _antigravity_transcript(conversation_dir: Path) -> tuple[Path, int, bool, bo
     except RawSourceChanged:
         raise
     except OSError:
-        if full_error is not None:
-            raise full_error
+        if full_unreadable:
+            raise _AntigravityOwnershipUnsettled("neither transcript can be read")
         return full, full_size, False, False
     if not compact_complete or not _antigravity_has_message(compact_records):
-        if full_error is not None:
-            raise full_error
+        if full_unreadable:
+            raise _AntigravityOwnershipUnsettled("its full log is inaccessible with no usable compact log")
         return full, full_size, False, False
 
     # A promptless child may inherit an excluded parent's memberships from
@@ -6352,7 +6422,7 @@ def _antigravity_transcript(conversation_dir: Path) -> tuple[Path, int, bool, bo
                 return full, full_size, False, False
 
     reason = (
-        "full-unreadable" if full_error is not None
+        "full-unreadable" if full_unreadable
         else "full-without-messages" if not full_usable
         else "malformed-full"
     )
@@ -6360,7 +6430,7 @@ def _antigravity_transcript(conversation_dir: Path) -> tuple[Path, int, bool, bo
     return (
         compact, compact_size,
         bool(full_assignment or _antigravity_root_prompt(full_records)),
-        full_error is not None,
+        full_unreadable,
     )
 
 
@@ -6376,7 +6446,7 @@ def _antigravity_log_stamps(conversation_dir: Path) -> tuple:
         except OSError:
             stamps.append(("unreadable",))
         else:
-            stamps.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+            stamps.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode))
     return tuple(stamps)
 
 
@@ -6387,52 +6457,75 @@ def _antigravity_ownership_metadata(
     return (summary.get("parent"), tuple(summary.get("folders", [])), tuple(workspaces.get(conversation_id, [])))
 
 
-def _antigravity_ownership_snapshot_matches(
+def _antigravity_ownership_changes(
     ref: dict[str, Any], summaries: dict[str, dict[str, Any]], workspaces: dict[str, list[str]],
-) -> bool:
+) -> set[str]:
+    changes = set()
     for sid, (metadata, stamps) in ref.get("ownership_snapshot", {}).items():
         if metadata != _antigravity_ownership_metadata(sid, summaries, workspaces):
-            return False
-        if stamps is not None and stamps != _antigravity_log_stamps(ANTIGRAVITY_DIR / "brain" / sid):
-            return False
-    return True
+            changes.add(sid)
+        elif stamps is not None and stamps != _antigravity_log_stamps(ANTIGRAVITY_DIR / "brain" / sid):
+            changes.add(sid)
+    return changes
 
 
-def _get_antigravity_project_index(refresh: bool = False) -> dict[str, list[dict[str, Any]]]:
+def _get_antigravity_project_index(
+    refresh: bool = False, outcome: AntigravityScanOutcome | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    if outcome is not None:
+        if refresh or outcome._project_index is None:
+            outcome.unresolved_ids.clear()
+            outcome.verified_ids.clear()
+            outcome.parents.clear()
+            outcome.source_unavailable = False
+            outcome._project_index = _build_antigravity_project_index(outcome)
+        return outcome._project_index
     global _ANTIGRAVITY_PROJECT_INDEX
     if refresh or not _ANTIGRAVITY_PROJECT_INDEX:
         _ANTIGRAVITY_PROJECT_INDEX = _build_antigravity_project_index()
     return _ANTIGRAVITY_PROJECT_INDEX
 
 
-def _build_antigravity_project_index() -> dict[str, list[dict[str, Any]]]:
+def _build_antigravity_project_index(outcome: AntigravityScanOutcome | None = None) -> dict[str, list[dict[str, Any]]]:
     """Group every conversation that has a step log by working directory."""
     index: dict[str, list[dict[str, Any]]] = {}
     try:
-        conversation_dirs = sorted(
-            p for p in (ANTIGRAVITY_DIR / "brain").iterdir() if p.is_dir()
-        )
-    except OSError:
+        entries = sorted((ANTIGRAVITY_DIR / "brain").iterdir())
+    except FileNotFoundError:
         return index
+    except OSError:
+        if outcome is not None:
+            outcome.source_unavailable = True
+        return index
+    conversation_dirs = []
+    unsettled: set[str] = set()
+    for entry in entries:
+        try:
+            if stat.S_ISDIR(entry.stat().st_mode):
+                conversation_dirs.append(entry)
+        except OSError:
+            unsettled.add(entry.name)
     transcripts: dict[str, tuple[Path, int]] = {}
     ownership_confirmed: dict[str, bool] = {}
+    complete_ownership: set[str] = set()
     complete_compact_roots: set[str] = set()
     log_stamps: dict[str, tuple] = {}
-    # Conversations whose own ownership evidence cannot be settled in this
-    # scan, and those read from the compact log only because a full log that
-    # is still present could not be opened.
-    unsettled: set[str] = set()
+    # Conversations read from compact because the full log is inaccessible.
     full_unreadable: set[str] = set()
     from ..raw_sources import RawSourceChanged
 
     try:
         summaries = _load_antigravity_summaries()
         workspaces = _load_antigravity_prompt_workspaces()
+        if outcome is not None:
+            outcome.parents.update({
+                sid: summary["parent"] for sid, summary in summaries.items() if summary.get("parent")
+            })
         for conversation_dir in conversation_dirs:
             conversation_id = conversation_dir.name
             try:
                 before = _antigravity_log_stamps(conversation_dir)
-                transcript = _antigravity_transcript(conversation_dir)
+                transcript = _antigravity_transcript(conversation_dir, before)
                 if transcript is None:
                     continue
                 path, size, corroborated_full, unreadable_full = transcript
@@ -6440,7 +6533,7 @@ def _build_antigravity_project_index() -> dict[str, list[dict[str, Any]]]:
                 after = _antigravity_log_stamps(conversation_dir)
                 if before != after:
                     raise _AntigravityOwnershipUnsettled("its logs changed during discovery")
-            except (_AntigravityOwnershipUnsettled, RawSourceChanged) as error:
+            except (_AntigravityOwnershipUnsettled, RawSourceChanged, OSError) as error:
                 # One conversation with contradictory or still-changing logs
                 # must not hide every other conversation. Leave its indexed
                 # row as it is, and hold back whatever descends from it below,
@@ -6459,6 +6552,17 @@ def _build_antigravity_project_index() -> dict[str, list[dict[str, Any]]]:
             if not declared_parent and assignment:
                 summary["inferred_parent"] = assignment[0]
             has_conflict = bool(declared_parent and assignment and declared_parent != assignment[0])
+            if has_conflict:
+                unsettled.add(conversation_id)
+            if complete and not unreadable_full:
+                complete_ownership.add(conversation_id)
+            if outcome is not None:
+                if declared_parent or assignment:
+                    outcome.parents[conversation_id] = declared_parent or assignment[0]
+                elif path.name == "transcript_full.jsonl" and _antigravity_root_prompt(records):
+                    outcome.parents[conversation_id] = None
+                elif corroborated_full and _antigravity_root_prompt(records):
+                    outcome.parents[conversation_id] = None
             if path.name == "transcript.jsonl":
                 # Compact evidence alone cannot distinguish a root from a stale
                 # child missing its assignment. Require readable independent
@@ -6477,6 +6581,8 @@ def _build_antigravity_project_index() -> dict[str, list[dict[str, Any]]]:
         # Partial ownership data could move an excluded trace into an allowed
         # project. Defer this source and leave its previously indexed rows intact.
         logger.warning("Deferring Antigravity CLI discovery: cannot read project metadata")
+        if outcome is not None:
+            outcome.source_unavailable = True
         return index
 
     for conversation_id, (path, size) in transcripts.items():
@@ -6494,18 +6600,21 @@ def _build_antigravity_project_index() -> dict[str, list[dict[str, Any]]]:
         )
         # An unsettled ancestor was not read, so its own parent and the
         # workspaces above it are missing from this conversation's scope.
+        ownership_established = (
+            not ancestor
+            and all(ownership_confirmed.get(sid, False) for sid in ancestry)
+            and bool(summaries.get(ancestry[-1], {}).get("folders") or workspaces.get(ancestry[-1]))
+        )
         unconfirmed = any(sid in unsettled for sid in ancestry) or (
-            compact_dependent and (
-                bool(ancestor)
-                or not all(ownership_confirmed.get(sid, False) for sid in ancestry)
-                or not (summaries.get(ancestry[-1], {}).get("folders") or workspaces.get(ancestry[-1]))
-            )
+            (compact_dependent or len(ancestry) > 1) and not ownership_established
         )
         indexed_root_confirmation = (
             unconfirmed and len(ancestry) == 1 and not ancestor
             and conversation_id in complete_compact_roots
             and UNKNOWN_ANTIGRAVITY_CWD not in folders
         )
+        if outcome is not None and unconfirmed and not indexed_root_confirmation:
+            outcome.unresolved_ids.add(conversation_id)
         index.setdefault(folders[0], []).append({
             "id": conversation_id,
             "path": path,
@@ -6515,17 +6624,24 @@ def _build_antigravity_project_index() -> dict[str, list[dict[str, Any]]]:
             "inferred_parent": summary.get("inferred_parent"),
             "project_memberships": memberships,
             "ownership_unconfirmed": "root" if indexed_root_confirmation else "ancestry" if unconfirmed else None,
+            "unsettled_ancestors": tuple(sid for sid in ancestry[1:] if sid in unsettled),
             "full_log_unreadable": conversation_id in full_unreadable,
+            "compact_dependent": compact_dependent,
+            "ownership_verified": (
+                not unconfirmed and ownership_established and all(sid in complete_ownership for sid in ancestry)
+            ),
             "ownership_snapshot": {
                 sid: (_antigravity_ownership_metadata(sid, summaries, workspaces), log_stamps.get(sid))
                 for sid in ancestry
-            } if compact_dependent else {},
+            } if compact_dependent or outcome is not None else {},
         })
+    if outcome is not None:
+        outcome.mark_unresolved(unsettled)
     return index
 
 
-def _discover_antigravity_projects() -> list[dict]:
-    index = _get_antigravity_project_index(refresh=True)
+def _discover_antigravity_projects(outcome: AntigravityScanOutcome | None = None) -> list[dict]:
+    index = _get_antigravity_project_index(refresh=True, outcome=outcome)
     projects = []
     for cwd, refs in sorted(index.items()):
         project = {
@@ -6546,22 +6662,33 @@ def _parse_antigravity_project_sessions(
     project_dir_name: str,
     anonymizer: Anonymizer,
     include_thinking: bool,
+    outcome: AntigravityScanOutcome | None = None,
 ) -> list[dict]:
     sessions = []
-    refs = _get_antigravity_project_index().get(project_dir_name, [])
+    refs = _get_antigravity_project_index(outcome=outcome).get(project_dir_name, [])
     verify_ownership = any(ref.get("ownership_snapshot") for ref in refs)
     try:
         if verify_ownership:
             summaries = _load_antigravity_summaries()
             workspaces = _load_antigravity_prompt_workspaces()
     except (OSError, sqlite3.Error, ValueError):
+        if outcome is not None:
+            outcome.source_unavailable = True
+            outcome.verified_ids.clear()
+            outcome.mark_unresolved(ref["id"] for ref in refs)
         return []
     verified_refs = {}
     for ref in refs:
-        if ref.get("ownership_snapshot") and not _antigravity_ownership_snapshot_matches(ref, summaries, workspaces):
-            continue
+        if ref.get("ownership_snapshot"):
+            changes = _antigravity_ownership_changes(ref, summaries, workspaces)
+            if changes:
+                if outcome is not None:
+                    outcome.mark_unresolved(changes | {ref["id"]})
+                continue
         parsed = _parse_antigravity_transcript(ref, anonymizer, include_thinking)
         if not parsed or not parsed["messages"]:
+            if outcome is not None:
+                outcome.mark_unresolved([ref["id"]])
             continue
         parsed["project"] = _build_antigravity_project_name(project_dir_name)
         parsed["project_memberships"] = ref["project_memberships"]
@@ -6570,13 +6697,17 @@ def _parse_antigravity_project_sessions(
         parsed["client_origin"] = "cli"
         if ref.get("ownership_unconfirmed"):
             parsed["_antigravity_ownership_unconfirmed"] = ref["ownership_unconfirmed"]
-        elif ref.get("ownership_snapshot"):
+            # A plain parse/upsert has no scan outcome for skipped ancestors.
+            # Report only conflicts actually observed on this child's lineage.
+            if outcome is None and ref.get("unsettled_ancestors"):
+                parsed["_antigravity_unresolved_ancestors"] = ref["unsettled_ancestors"]
+        elif ref.get("compact_dependent"):
             parsed["_antigravity_compact_ownership_verified"] = True
         if ref.get("ownership_snapshot"):
             verified_refs[parsed["session_id"]] = ref
         if ref.get("full_log_unreadable"):
-            # Tells the index that a full log still exists but failed to open,
-            # so an already indexed full-fidelity row is not replaced.
+            # Full-log access failed. Preserve an already indexed
+            # full-fidelity row until the source can be read again.
             parsed["_antigravity_full_log_unreadable"] = True
         sessions.append(parsed)
     if verified_refs:
@@ -6584,12 +6715,25 @@ def _parse_antigravity_project_sessions(
             summaries = _load_antigravity_summaries()
             workspaces = _load_antigravity_prompt_workspaces()
         except (OSError, sqlite3.Error, ValueError):
+            if outcome is not None:
+                outcome.source_unavailable = True
+                outcome.verified_ids.clear()
+                outcome.mark_unresolved(verified_refs)
             return [row for row in sessions if row["session_id"] not in verified_refs]
-        sessions = [
-            row for row in sessions
-            if row["session_id"] not in verified_refs
-            or _antigravity_ownership_snapshot_matches(verified_refs[row["session_id"]], summaries, workspaces)
-        ]
+        changed = set()
+        for sid, ref in verified_refs.items():
+            changes = _antigravity_ownership_changes(ref, summaries, workspaces)
+            if changes:
+                changed.add(sid)
+                if outcome is not None:
+                    outcome.mark_unresolved(changes | {sid})
+        sessions = [row for row in sessions if row["session_id"] not in changed]
+        if outcome is not None and not outcome.source_unavailable:
+            outcome.verified_ids.update(
+                row["session_id"] for row in sessions
+                if verified_refs[row["session_id"]]["ownership_verified"]
+                and row["session_id"] not in outcome.unresolved_ids
+            )
     return sessions
 
 

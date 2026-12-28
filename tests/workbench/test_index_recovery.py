@@ -66,6 +66,103 @@ def _scan_one_session() -> dict[str, object]:
     return {"ok": True}
 
 
+def test_antigravity_ownership_table_old_index_migration_and_idempotent_reopen(recovery_install):
+    conn = index_module.open_index()
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        conn.execute("DROP TABLE antigravity_unresolved_ownership")
+        conn.commit()
+    finally:
+        conn.close()
+    conn = index_module.open_index()
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == version
+        index_module.mark_antigravity_ownership_unresolved(conn, ["missing-native-id"])
+    finally:
+        conn.close()
+    conn = index_module.open_index()
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == version
+        assert [row["session_id"] for row in conn.execute(
+            "SELECT session_id FROM antigravity_unresolved_ownership"
+        )] == ["missing-native-id"]
+    finally:
+        conn.close()
+
+
+def test_guided_rebuild_preserves_unresolved_antigravity_ids_and_descendants(recovery_install):
+    parent = {
+        **_session(), "session_id": "parent", "source": "antigravity",
+        "project": "antigravity:public", "project_memberships": ["antigravity:public"],
+    }
+    child = {**parent, "session_id": "child", "parent_session_id": "parent"}
+    conn = index_module.open_index()
+    try:
+        index_module.upsert_sessions(conn, [parent, child])
+        index_module.update_session(conn, "child", status="approved", notes="Keep my review")
+        index_module.set_hold_state(conn, "child", "pending_review", changed_by="user")
+        index_module.mark_antigravity_ownership_unresolved(conn, ["parent", "missing-native-id"])
+    finally:
+        conn.close()
+
+    def scan():
+        rebuilt = index_module.open_index()
+        try:
+            index_module.upsert_sessions(rebuilt, [parent, child])
+            index_module.mark_antigravity_ownership_unresolved(rebuilt, ["new-unresolved-id"])
+        finally:
+            rebuilt.close()
+        return {"ok": True}
+
+    result = index_recovery.guided_rebuild(scan)
+    assert result["status"] == "ready"
+    rebuilt = index_module.open_index()
+    try:
+        assert {row["session_id"] for row in rebuilt.execute(
+            "SELECT session_id FROM antigravity_unresolved_ownership"
+        )} == {"parent", "child", "missing-native-id", "new-unresolved-id"}
+        assert len(index_module.antigravity_ownership_blockers(rebuilt, ["parent", "child"])) == 2
+        row = rebuilt.execute(
+            "SELECT review_status, reviewer_notes, hold_state FROM sessions WHERE session_id = 'child'"
+        ).fetchone()
+        assert tuple(row) == ("approved", "Keep my review", "pending_review")
+    finally:
+        rebuilt.close()
+
+
+@pytest.mark.parametrize("unreadable_state", [
+    ["antigravity unresolved ownership"],
+    ["database schema and durable safety state"],
+    [],
+])
+def test_rebuild_unreadable_antigravity_ownership_requires_new_proof(
+    recovery_install, unreadable_state,
+):
+    trace = {
+        **_session(), "session_id": "antigravity-trace", "source": "antigravity",
+        "project": "antigravity:public", "project_memberships": ["antigravity:public"],
+    }
+    conn = index_module.open_index()
+    try:
+        index_module.upsert_sessions(conn, [trace])
+        # An old database without the new table is distinct from failure to
+        # read a table that exists. Its normal additive migration starts empty.
+        conn.execute("DROP TABLE antigravity_unresolved_ownership")
+        snapshot, errors = index_recovery._recovery_snapshot(conn)
+        assert "antigravity unresolved ownership" not in errors
+        conn.commit()
+    finally:
+        conn.close()
+    conn = index_module.open_index()
+    try:
+        index_recovery._restore_snapshot(conn, snapshot, unreadable_state=unreadable_state)
+        index_module.set_hold_state(conn, "antigravity-trace", "released", changed_by="user")
+        blockers = index_module.antigravity_ownership_blockers(conn, ["antigravity-trace"])
+        assert bool(blockers) == bool(unreadable_state)
+    finally:
+        conn.close()
+
+
 def _add_recovery_finding(conn: sqlite3.Connection, *, decided: bool) -> None:
     revision = conn.execute(
         "SELECT content_revision FROM sessions WHERE session_id = ?",
@@ -1739,5 +1836,16 @@ def test_guided_rebuild_preserves_pinned_review_after_append(recovery_install):
         restored = load_share_snapshot(conn, share_id, 'session-recovery')
         assert restored['messages'][0]['content'] == 'reviewed original'
         assert not index_module.share_revision_blockers(conn, share_id)
+    finally:
+        conn.close()
+
+
+def test_recovery_rejects_renamed_ownership_key(recovery_install):
+    conn = index_module.open_index()
+    try:
+        index_module.mark_antigravity_ownership_unresolved(conn, {"unsettled"})
+        conn.execute("ALTER TABLE antigravity_unresolved_ownership RENAME COLUMN session_id TO damaged")
+        _, errors = index_recovery._recovery_snapshot(conn)
+        assert "antigravity unresolved ownership" in errors
     finally:
         conn.close()
