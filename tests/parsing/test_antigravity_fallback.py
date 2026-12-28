@@ -1069,3 +1069,84 @@ def test_scan_outcome_compact_only_root_is_conditional_and_not_verified(
     assert rows[0]["_antigravity_ownership_unconfirmed"] == "root"
     assert SESSION not in outcome.verified_ids
     assert SESSION not in outcome.parents
+
+
+@pytest.mark.parametrize("change", ["empty-log", "missing-directory", "workspace-only"])
+def test_skipped_transcript_cannot_hide_new_ownership(
+    antigravity_home, fallback_index, monkeypatch, change,
+):
+    from clawjournal.workbench import daemon, index
+
+    monkeypatch.setattr(daemon, "CONFIG_DIR", index.CONFIG_DIR)
+    monkeypatch.setattr(daemon, "run_findings_pipeline", lambda *_a, **_kw: None)
+    scanner = daemon.Scanner(source_filter="antigravity")
+    conn = fallback_index
+    home = antigravity_home
+    _add_safe_root(home)
+    _transcript(home, "transcript_full.jsonl", _turn("Private parent", "Done"), session=PARENT)
+    turn = _turn("Read fixture", "Synthetic answer")
+    full = _transcript(home, "transcript_full.jsonl", turn)
+    _add_descendant(home, CHILD, SESSION)
+    scanner.scan_once()
+    index.update_session(conn, SESSION, status="approved")
+    index.set_hold_state(conn, SESSION, "released", changed_by="user")
+    draft = index.create_share(conn, [SESSION])
+    original = index.get_session_detail(conn, SESSION)
+    blob = Path(original["blob_path"]).read_bytes()
+
+    def export():
+        return index.export_share_to_disk(
+            conn, draft, index.get_share(conn, draft), excluded_projects=["antigravity:private"],
+        )[1]
+
+    assert len(export()["sessions"]) == 1
+    if change == "missing-directory":
+        (home / "brain" / SESSION).rename(home / "removed")
+    else:
+        full.write_bytes(b"")
+    # A missing log with unchanged metadata is not a new ownership conflict.
+    scanner.scan_once()
+    assert not index.antigravity_ownership_blockers(conn, [SESSION, SAFE])
+
+    if change == "workspace-only":
+        (home / "history.jsonl").write_text(
+            json.dumps({"conversationId": SESSION, "workspace": PRIVATE}) + "\n", encoding="utf-8",
+        )
+    else:
+        _set_summary_parent(home, SESSION, PARENT)
+    scanner.scan_once()
+    blockers = index.antigravity_ownership_blockers(conn, [SESSION, CHILD, SAFE])
+    assert {row["session_id"] for row in blockers} == {SESSION, CHILD}
+    assert not export()["sessions"]
+    held = index.get_session_detail(conn, SESSION)
+    assert "antigravity:private" in held["project_memberships"]
+    assert (held["review_status"], held["hold_state"]) == ("approved", "released")
+    assert Path(held["blob_path"]).read_bytes() == blob
+
+    _transcript(home, "transcript_full.jsonl", turn)
+    scanner.scan_once()
+    assert not index.antigravity_ownership_blockers(conn, [SESSION, CHILD, SAFE])
+    assert "antigravity:private" in index.get_session_detail(conn, SESSION)["project_memberships"]
+    eligible = index.get_share_ready_stats(conn, include_unapproved=True, excluded_projects=["antigravity:private"])
+    assert {row["session_id"] for row in eligible["sessions"]} == {SAFE}
+
+
+def test_missing_log_tree_still_checks_parent_without_new_workspaces(
+    antigravity_home, fallback_index, monkeypatch,
+):
+    from clawjournal.workbench import daemon, index
+
+    home = antigravity_home
+    monkeypatch.setattr(daemon, "CONFIG_DIR", index.CONFIG_DIR)
+    monkeypatch.setattr(daemon, "run_findings_pipeline", lambda *_a, **_kw: None)
+    _transcript(home, "transcript_full.jsonl", _turn("Read fixture", "Done"))
+    scanner = daemon.Scanner(source_filter="antigravity")
+    scanner.scan_once()
+    assert not index.antigravity_ownership_blockers(fallback_index, [SESSION])
+
+    (home / "brain").rename(home / "removed")
+    # This parent has no new workspace label. The changed lineage alone
+    # invalidates proof even when discovery returns no parseable projects.
+    _set_summary_parent(home, SESSION, SAFE)
+    scanner.scan_once()
+    assert index.antigravity_ownership_blockers(fallback_index, [SESSION])

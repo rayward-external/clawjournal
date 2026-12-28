@@ -2544,6 +2544,15 @@ def _antigravity_compact_source(session: Mapping[str, Any]) -> bool:
     )
 
 
+def _known_antigravity_workspaces(project: Any, memberships: Any) -> set[str]:
+    """Preserve real workspaces, including the primary project on legacy rows."""
+    known = antigravity_project_memberships(memberships)
+    if isinstance(project, str) and project.startswith("antigravity:"):
+        known.add(project)
+    known.discard("antigravity:unknown")
+    return known
+
+
 def _antigravity_scope_matches_blob(blob: dict[str, Any] | None, row: Mapping[str, Any]) -> bool:
     """A malformed or empty scope cannot corroborate another empty scope."""
     memberships = antigravity_project_memberships(row.get("project_memberships"))
@@ -2587,6 +2596,7 @@ def mark_antigravity_ownership_unresolved(
     session_ids: Iterable[str],
     *,
     parents: Mapping[str, str | Collection[str] | None] | None = None,
+    metadata_only_memberships: Mapping[str, list[str]] | None = None,
     source_unavailable: bool = False,
 ) -> set[str]:
     """Persist unresolved native IDs and descendants using known lineage."""
@@ -2595,7 +2605,7 @@ def mark_antigravity_ownership_unresolved(
         conn.execute("BEGIN IMMEDIATE")
     try:
         rows = conn.execute(
-            "SELECT session_id, parent_session_id FROM sessions WHERE source = 'antigravity'"
+            "SELECT session_id, parent_session_id, project_memberships FROM sessions WHERE source = 'antigravity'"
         ).fetchall()
         unresolved = {
             row["session_id"] for row in conn.execute(
@@ -2607,8 +2617,20 @@ def mark_antigravity_ownership_unresolved(
             affected.update(row["session_id"] for row in rows)
         children: dict[str, set[str]] = {}
         for row in rows:
+            sid = row["session_id"]
             if row["parent_session_id"]:
-                children.setdefault(row["parent_session_id"], set()).add(row["session_id"])
+                children.setdefault(row["parent_session_id"], set()).add(sid)
+            if metadata_only_memberships and sid in metadata_only_memberships:
+                # Absence alone doesn't contradict an indexed trace. A newly
+                # observed parent or workspace does, even without any messages.
+                parent = (parents or {}).get(sid)
+                observed = metadata_only_memberships[sid]
+                if (
+                    (parent and parent != row["parent_session_id"])
+                    or set(observed) - antigravity_project_memberships(row["project_memberships"])
+                ):
+                    affected.add(sid)
+                    _widen_deferred_antigravity_scope(conn, row, observed)
         for child, evidenced_parents in (parents or {}).items():
             if isinstance(evidenced_parents, str):
                 evidenced_parents = [evidenced_parents]
@@ -4204,10 +4226,9 @@ def upsert_sessions(
             # Neither representation may drop established membership that
             # enforces exclusions. Keep the historical row and blob while
             # durable uncertainty restricts it and its known descendants.
-            previous_memberships = antigravity_project_memberships(existing["project_memberships"])
-            if existing["project"].startswith("antigravity:"):
-                previous_memberships.add(existing["project"])
-            previous_memberships.discard("antigravity:unknown")
+            previous_memberships = _known_antigravity_workspaces(
+                existing["project"], existing["project_memberships"],
+            )
             current_memberships = antigravity_project_memberships(memberships)
             previous_parent = existing["parent_session_id"]
             if (

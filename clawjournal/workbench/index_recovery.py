@@ -1660,6 +1660,44 @@ def _restore_session_state(
     return restored, needs_review, skipped_share_links
 
 
+def _restore_antigravity_scope(
+    conn: sqlite3.Connection,
+    rows: list[dict[str, Any]],
+    *,
+    source_unavailable: bool,
+) -> int:
+    """Retain known workspaces across the rebuild's otherwise fresh scan."""
+    prior = {row["session_id"]: row for row in rows if row.get("source") == "antigravity"}
+    narrowed: dict[str, str] = {}
+    for current in conn.execute(
+        "SELECT session_id, project_memberships FROM sessions WHERE source = 'antigravity'"
+    ):
+        sid = current["session_id"]
+        old = prior.get(sid)
+        if old is None:
+            continue
+        # Match normal upsert even for older indexes without membership lists.
+        known = index_module._known_antigravity_workspaces(
+            old.get("project"), old.get("project_memberships"),
+        )
+        observed = index_module.antigravity_project_memberships(current["project_memberships"])
+        if not known.issubset(observed):
+            observed.discard("antigravity:unknown")
+            narrowed[sid] = json.dumps(sorted(known | observed))
+
+    conn.executemany(
+        "UPDATE sessions SET project_memberships = ? WHERE session_id = ?",
+        ((scope, sid) for sid, scope in narrowed.items()),
+    )
+    # Include both old and rebuilt lineage if the rescan also lost a parent.
+    index_module.mark_antigravity_ownership_unresolved(
+        conn, narrowed.keys(),
+        parents={sid: row.get("parent_session_id") for sid, row in prior.items()},
+        source_unavailable=source_unavailable,
+    )
+    return len(narrowed)
+
+
 def _restore_finding_decisions(
     conn: sqlite3.Connection,
     rows: list[dict[str, Any]],
@@ -1845,22 +1883,13 @@ def _restore_snapshot(
             "database schema",
             "database schema and durable safety state",
         }.intersection(unreadable_state))
-        index_module.mark_antigravity_ownership_unresolved(
-            conn, (), source_unavailable=ownership_state_unreadable,
+        narrowed = _restore_antigravity_scope(
+            conn, snapshot.get("sessions", []), source_unavailable=ownership_state_unreadable,
         )
-        # A rescan may see fewer workspaces than the old index. Until
-        # ownership is settled, neither set of known exclusions can be lost.
-        prior_scopes = {
-            row["session_id"]: row.get("project_memberships")
-            for row in snapshot.get("sessions", []) if row.get("source") == "antigravity"
-        }
-        for current in conn.execute(
-            """SELECT s.session_id, s.project_memberships FROM sessions s
-               JOIN antigravity_unresolved_ownership u ON u.session_id = s.session_id
-               WHERE s.source = 'antigravity'"""
-        ).fetchall():
-            index_module._widen_deferred_antigravity_scope(
-                conn, current, prior_scopes.get(current["session_id"]),
+        if narrowed:
+            warnings.append(
+                f"The rescan omitted known workspaces for {narrowed} Antigravity trace(s). "
+                "Sharing is blocked for those traces and their descendants until ownership is verified."
             )
         if ownership_state_unreadable:
             warnings.append(
